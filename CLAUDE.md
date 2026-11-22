@@ -72,7 +72,7 @@ re-seeds the DB and app catalog only at master start.
 
 ## UI tests
 
-`tools/uitest/` — Puppeteer driving system Chrome over an ssh `-L 8443` tunnel.
+`tools/uitest/` — Puppeteer driving Chrome (`CHROME=` to override) over an ssh `-L 19443` tunnel.
 
 - `tools/uitest/run-all.sh` — the whole safe suite under one tunnel with one
   TOTP extraction and a pass/fail summary. Prefer this.
@@ -84,7 +84,7 @@ re-seeds the DB and app catalog only at master start.
 - Storage/backup and app-SSO tests are stateful (scratch disks + fstab, or a
   live provisioned guest) and stay as dedicated scripts (`run-app-sso.sh`,
   etc.). See `tools/uitest/README.md`.
-- Never `pkill -f 'ssh … 8443'` to recycle a tunnel — it matches the killer's
+- Never `pkill -f 'ssh … 19443'` to recycle a tunnel — it matches the killer's
   own command line and takes out the shell.
 
 ## DragonFly vs Linux

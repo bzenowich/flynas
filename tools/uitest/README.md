@@ -7,6 +7,15 @@ npm install puppeteer-core     # in this directory, once
 ./run-all.sh                   # the whole safe suite: one tunnel, one TOTP
 ```
 
+With no Chrome at `/usr/bin/google-chrome`, point `CHROME` at another
+binary, e.g. a chrome-headless-shell from
+`npx @puppeteer/browsers install chrome-headless-shell@stable`.
+The tests reach the UI at `https://localhost:$FLYNAS_PORT` (default
+19443; the runners export it).
+
+`run-unlock.sh` (encrypted-storage unlock, `test-unlock.mjs`) is stateful
+like the storage test: it formats the scratch disks vbd1-4 with flcrypt.
+
 `run-all.sh` is the way in. It sources `../../bin/_common.sh`, so the
 tunnel and every DB probe use the harness's SSH identity — host, port
 2322 and key resolved by `hammer2-raid6/vmenv.sh`, **not** an
@@ -16,7 +25,7 @@ exports `FLYNAS_SSH` (the whole ssh invocation as one string) for the
 node tests that read the DB.
 
 To drive one test by hand, keep the tunnel in the same shell — the
-`ssh -f -L 8443` form drops intermittently in some environments and
+`ssh -f -L` form drops intermittently in some environments and
 surfaces as bogus "page not loaded" / "element not found" failures:
 
 ```sh
@@ -25,7 +34,7 @@ TOTP_SECRET=$(vssh sh <<'EOF'
 sqlite3 /usr/local/flynas/flynas.db "SELECT totp_secret FROM users WHERE is_admin=1 LIMIT 1"
 EOF
 )
-ssh $VM_SSH_OPTS -N -L 8443:localhost:443 "$VM_TARGET" & T=$!
+ssh $VM_SSH_OPTS -N -L 19443:localhost:443 "$VM_TARGET" & T=$!
 sleep 3
 TOTP_SECRET=$TOTP_SECRET node test-vms.mjs
 kill $T
@@ -35,9 +44,9 @@ Background the `ssh` line directly rather than `vssh`: backgrounding a
 shell *function* gives you the pid of a subshell, and killing that leaves
 the real tunnel running.
 
-Don't `pkill -f 'ssh … 8443'` to recycle the tunnel — the pattern
+Don't `pkill -f 'ssh … 19443'` to recycle the tunnel — the pattern
 matches the killer's own command line and takes out the shell
-(exit 144). Gate on `curl -ks https://localhost:8443/api/health`.
+(exit 144). Gate on `curl -ks https://localhost:19443/api/health`.
 
 Each test sets `window.__flynasPauseRefresh = true` after login so the
 pages' 5s auto-refresh can't rebuild the DOM mid-click/keystroke

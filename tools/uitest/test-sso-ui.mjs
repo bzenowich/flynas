@@ -14,7 +14,7 @@ import { createHmac } from 'crypto';
 import { execSync } from 'child_process';
 
 const SECRET = process.env.TOTP_SECRET;
-const BASE = 'https://localhost:8443';
+const BASE = `https://localhost:${process.env.FLYNAS_PORT || 19443}`;
 const TARGET = 'ssouitestuser';
 
 function b32decode(s) {
@@ -87,7 +87,7 @@ async function clickRowControl(page, name, controls) {
 }
 
 const browser = await puppeteer.launch({
-    executablePath: '/usr/bin/google-chrome',
+    executablePath: process.env.CHROME || '/usr/bin/google-chrome',
     headless: 'new',
     args: ['--no-sandbox', '--ignore-certificate-errors', '--window-size=1280,1000'],
     defaultViewport: { width: 1280, height: 1000 },

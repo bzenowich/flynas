@@ -60,6 +60,10 @@ function _M.open(path)
 
     local self = setmetatable({ _db = handle[0] }, mt)
 
+    -- Wait for a writer (nginx workers, the monitor timers) instead of
+    -- failing at once with SQLITE_BUSY; a failed session lookup used to
+    -- read as "no session" and log the user out.
+    self:exec("PRAGMA busy_timeout = 5000")
     -- Set WAL mode and enable foreign keys
     self:exec("PRAGMA journal_mode = WAL")
     self:exec("PRAGMA foreign_keys = ON")

@@ -26,6 +26,7 @@ DB="/usr/local/flynas/flynas.db"
 # HTTPS proxy (socat -> proxy.sock, see sandbox.conf), and a forward that
 # loses the bind would leave the tests talking to it.
 PORT="${FLYNAS_PORT:-19443}"
+export FLYNAS_PORT="$PORT"
 
 # All SQL/sh is piped to `vssh sh` via heredoc — the VM login shell is
 # tcsh and re-parses any inline command, choking on SQL parens (see README).

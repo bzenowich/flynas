@@ -29,25 +29,26 @@ const Clay_Color COLOR_NAV_ACTIVE= (Clay_Color) {0, 149, 213, 40};
 
 // ---------------------------------------------------------------
 // Frame arena for per-frame userData (cursor hints for the HTML
-// renderer), same mechanism as the Clay web example.
+// renderer).  The Clay web example bumps through the 1 KB scratch area
+// JS hands over, unchecked; past 64 allocations that ran into the Clay
+// context at __heap_base+2048 (a Storage page with 15 disks trapped in
+// MeasureTextCached).  A static, bounded arena instead.
 // ---------------------------------------------------------------
-typedef struct {
-    void* memory;
-    uintptr_t offset;
-} Arena;
-
-Arena frameArena = {};
-
 typedef struct {
     Clay_String link;
     bool cursorPointer;
     bool disablePointerEvents;
 } CustomHTMLData;
 
+#define FRAME_ARENA_ITEMS 8192
+static CustomHTMLData frameArena[FRAME_ARENA_ITEMS];
+static int frameArenaUsed;
+
 CustomHTMLData* FrameAllocateCustomData(CustomHTMLData data) {
-    CustomHTMLData *customData = (CustomHTMLData *)(frameArena.memory + frameArena.offset);
+    static CustomHTMLData overflow;
+    CustomHTMLData *customData = frameArenaUsed < FRAME_ARENA_ITEMS
+        ? &frameArena[frameArenaUsed++] : &overflow;
     *customData = data;
-    frameArena.offset += sizeof(CustomHTMLData);
     return customData;
 }
 
@@ -2750,8 +2751,9 @@ Clay_RenderCommandArray CreateLayout(float deltaTime) {
     return Clay_EndLayout(deltaTime);
 }
 
+// Kept for index.html; the frame arena is static now.
 CLAY_WASM_EXPORT("SetScratchMemory") void SetScratchMemory(void * memory) {
-    frameArena.memory = memory;
+    (void)memory;
 }
 
 CLAY_WASM_EXPORT("UpdateDrawFrame") Clay_RenderCommandArray UpdateDrawFrame(
@@ -2762,7 +2764,7 @@ CLAY_WASM_EXPORT("UpdateDrawFrame") Clay_RenderCommandArray UpdateDrawFrame(
     bool arrowKeyDownPressedThisFrame, bool arrowKeyUpPressedThisFrame,
     bool dKeyPressedThisFrame, float deltaTime)
 {
-    frameArena.offset = 0;
+    frameArenaUsed = 0;
     windowWidth = width;
     windowHeight = height;
     Clay_SetLayoutDimensions((Clay_Dimensions) { width, height });

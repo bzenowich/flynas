@@ -8,7 +8,7 @@ import puppeteer from 'puppeteer-core';
 import { createHmac } from 'crypto';
 
 const SECRET = process.env.TOTP_SECRET;
-const BASE = 'https://localhost:8443';
+const BASE = `https://localhost:${process.env.FLYNAS_PORT || 19443}`;
 
 function b32decode(s) {
     const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -73,7 +73,7 @@ async function waitFor(page, text, opts, tries = 12) {
 }
 
 const browser = await puppeteer.launch({
-    executablePath: '/usr/bin/google-chrome',
+    executablePath: process.env.CHROME || '/usr/bin/google-chrome',
     headless: 'new',
     args: ['--no-sandbox', '--ignore-certificate-errors', '--window-size=1280,900'],
     defaultViewport: { width: 1280, height: 900 },

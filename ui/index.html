@@ -2128,6 +2128,7 @@
         function handleTouch (event) {
             if (event.touches.length === 1) {
                 window.touchDown = true;
+                if (event.type === 'touchstart') window.touchDownThisFrame = true;
                 let target = event.target;
                 let scrollTop = 0;
                 let scrollLeft = 0;
@@ -2145,6 +2146,9 @@
         document.addEventListener("touchmove", handleTouch);
         document.addEventListener("touchend", () => {
             window.touchDown = false;
+            // a tap shorter than a frame: the frame that sees it still
+            // needs the position, so renderLoop clears it afterwards
+            if (window.touchDownThisFrame) { window.touchEndPending = true; return; }
             window.mousePositionXThisFrame = 0;
             window.mousePositionYThisFrame = 0;
         })
@@ -2162,13 +2166,20 @@
             window.mousePositionYThisFrame = event.y + scrollTop;
         });
 
+        // Clay sees the button once a frame.  Clicks faster than the frame
+        // rate (a slow frame while a page re-renders, a quick double click)
+        // would lose a press, or a release between two presses, so each
+        // change is queued and renderLoop feeds Clay one per frame.
+        window.mouseQueue = [];
         document.addEventListener("mousedown", () => {
             window.mouseDown = true;
             window.mouseDownThisFrame = true;
+            if (window.mouseQueue.length < 16) window.mouseQueue.push(true);
         });
 
         document.addEventListener("mouseup", () => {
             window.mouseDown = false;
+            if (window.mouseQueue.length < 16) window.mouseQueue.push(false);
         });
 
         const importObject = {
@@ -2451,7 +2462,11 @@
     function renderLoop(currentTime) {
         const elapsed = currentTime - previousFrameTime;
         previousFrameTime = currentTime;
-        instance.exports.UpdateDrawFrame(scratchSpaceAddress, window.innerWidth, window.innerHeight, 0, 0, window.mousePositionXThisFrame, window.mousePositionYThisFrame, window.touchDown, window.mouseDown, 0, 0, 0, elapsed / 1000);
+        // One queued mouse change per frame (see the mousedown handler);
+        // a tap shorter than a frame counts as down for one frame.
+        const mouseDownNow = window.mouseQueue.length ? window.mouseQueue.shift() : window.mouseDown;
+        instance.exports.UpdateDrawFrame(scratchSpaceAddress, window.innerWidth, window.innerHeight, 0, 0, window.mousePositionXThisFrame, window.mousePositionYThisFrame,
+            window.touchDown || !!window.touchDownThisFrame, mouseDownNow, 0, 0, 0, elapsed / 1000);
         const authAction = instance.exports.TakeAction();
         if (authAction === ACTION_SUBMIT) {
             submitAuth();
@@ -2476,6 +2491,12 @@
         renderLoopHTML();
         requestAnimationFrame(renderLoop);
         window.mouseDownThisFrame = false;
+        window.touchDownThisFrame = false;
+        if (window.touchEndPending) {
+            window.touchEndPending = false;
+            window.mousePositionXThisFrame = 0;
+            window.mousePositionYThisFrame = 0;
+        }
     }
     init();
 </script>

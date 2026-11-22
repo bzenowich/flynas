@@ -18,7 +18,7 @@ import puppeteer from 'puppeteer-core';
 import { createHmac } from 'crypto';
 
 const SECRET = process.env.TOTP_SECRET;
-const BASE = 'https://localhost:8443';
+const BASE = `https://localhost:${process.env.FLYNAS_PORT || 19443}`;
 const CLIENT_ID = process.env.OIDC_CLIENT_ID || 'uitest-oidc';
 const REDIRECT = BASE + '/oidc-cb-probe';
 const STATE = 'uitest-state-7Z9';
@@ -68,7 +68,7 @@ const authorizeUrl = () => BASE + '/api/oidc/authorize?' + new URLSearchParams({
 }).toString();
 
 const browser = await puppeteer.launch({
-    executablePath: '/usr/bin/google-chrome',
+    executablePath: process.env.CHROME || '/usr/bin/google-chrome',
     headless: 'new',
     args: ['--no-sandbox', '--ignore-certificate-errors', '--window-size=1280,800'],
     defaultViewport: { width: 1280, height: 800 },
@@ -127,7 +127,7 @@ try {
     await page.goto(BASE + '/?return=' + encodeURIComponent(evil), { waitUntil: 'networkidle0' });
     await sleep(1500);
     const host = await page.evaluate(() => location.host);
-    if (host !== 'localhost:8443') throw new Error(`open-redirect guard FAILED: navigated to ${host}`);
+    if (host !== new URL(BASE).host) throw new Error(`open-redirect guard FAILED: navigated to ${host}`);
     if (!(await findText(page, 'Dashboard'))) throw new Error('no dashboard after blocked open-redirect');
     console.log('open-redirect guard (//evil rejected, stayed on dashboard): OK');
 

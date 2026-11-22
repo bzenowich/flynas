@@ -139,7 +139,7 @@ function _M.require_session()
         return
     end
 
-    local user = conn:query_one(
+    local user, qerr = conn:query_one(
         "SELECT u.id, u.username, u.is_admin, u.created_at FROM users u " ..
         "JOIN sessions s ON s.user_id = u.id " ..
         "WHERE s.token = ? AND s.state = 'active' AND s.expires_at > datetime('now')",
@@ -147,6 +147,13 @@ function _M.require_session()
     )
     conn:close()
 
+    -- A failed lookup (database busy) is not a missing session: a 401
+    -- sends the UI back to the login screen.
+    if qerr then
+        ngx.log(ngx.ERR, "session lookup failed: ", qerr)
+        json.response({ error = "internal error" }, 500)
+        return
+    end
     if not user then
         json.response({ error = "unauthorized" }, 401)
         return

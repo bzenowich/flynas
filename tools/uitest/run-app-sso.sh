@@ -23,6 +23,7 @@ EOF
 )
 [ -n "$TOTP_SECRET" ] || { echo "no admin TOTP secret"; exit 1; }
 PORT="${FLYNAS_PORT:-19443}"
+export FLYNAS_PORT="$PORT"
 echo "guest=$GUEST_IP port=$PORT"
 
 cleanup() { [ -n "$T" ] && kill "$T" 2>/dev/null || true; }

@@ -3,13 +3,13 @@
 // chain (Forgejo → FlyNAS /authorize → back to Forgejo callback → logged in).
 //
 // Tunnels (set up by run-app-sso.sh):
-//   https://localhost:8443  → h2dev:443        (FlyNAS UI + /api/oidc/authorize)
+//   https://localhost:19443 → h2dev:443        (FlyNAS UI + /api/oidc/authorize)
 //   http://localhost:20001  → h2dev → guest:3000 (Forgejo, matches its ROOT_URL)
 import puppeteer from 'puppeteer-core';
 import { createHmac } from 'crypto';
 
 const SECRET = process.env.TOTP_SECRET;
-const FLYNAS = 'https://localhost:8443';
+const FLYNAS = `https://localhost:${process.env.FLYNAS_PORT || 19443}`;
 const FORGEJO = 'http://localhost:20001';
 
 function b32decode(s) {
@@ -43,7 +43,7 @@ async function findText(page, t) {
 }
 
 const browser = await puppeteer.launch({
-    executablePath: '/usr/bin/google-chrome',
+    executablePath: process.env.CHROME || '/usr/bin/google-chrome',
     headless: 'new',
     args: ['--no-sandbox', '--ignore-certificate-errors', '--window-size=1280,1000'],
     defaultViewport: { width: 1280, height: 1000 },
