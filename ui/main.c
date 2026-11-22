@@ -273,6 +273,7 @@ CLAY_WASM_EXPORT("TakeAction") int TakeAction(void) {
 #define PACT_FWD_ADD         45
 #define PACT_FWD_DELETE      46
 #define PACT_VM_CONSOLE      47
+#define PACT_STOR_UNLOCK     51
 // Low 6 bits = action code, remaining bits = row id
 #define PACT_PACK(action, arg) ((action) | ((arg) << 6))
 
@@ -473,6 +474,25 @@ CLAY_WASM_EXPORT("SetStorInput") void SetStorInput(uint32_t off, uint32_t len) {
 
 CLAY_WASM_EXPORT("SetStorError") void SetStorError(uint32_t off, uint32_t len) {
     storError = poolString(off, len);
+}
+
+// Encrypted array (flcrypt).  JS sends the state line, the detail line
+// and the passphrase already masked; shown = an array is configured,
+// locked = offer the passphrase box.
+static bool storCryptShown, storCryptLocked, storCryptBusy;
+static Clay_String storCryptState, storCryptDetail, storCryptPass;
+
+CLAY_WASM_EXPORT("SetStorCrypt")
+void SetStorCrypt(bool shown, bool locked, bool busy,
+                  uint32_t stateOff, uint32_t stateLen,
+                  uint32_t detailOff, uint32_t detailLen,
+                  uint32_t passOff, uint32_t passLen) {
+    storCryptShown = shown;
+    storCryptLocked = locked;
+    storCryptBusy = busy;
+    storCryptState = poolString(stateOff, stateLen);
+    storCryptDetail = poolString(detailOff, detailLen);
+    storCryptPass = poolString(passOff, passLen);
 }
 
 void HandleVolDelete(Clay_ElementId elementId, Clay_PointerData pointerInfo, void *userData) {
@@ -1583,7 +1603,41 @@ void StorDisksCard(void) {
     }
 }
 
+void StorCryptCard(void) {
+    CARD("StorCryptCard") {
+        CLAY(CLAY_ID("StorCryptHead"), { .layout = {
+            .sizing = { .width = CLAY_SIZING_GROW(0) },
+            .childGap = 10,
+            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+        } }) {
+            CardTitle(CLAY_STRING("Encrypted storage"));
+            CLAY_TEXT(storCryptState, CLAY_TEXT_CONFIG({
+                .fontId = FONT_ID_BODY, .fontSize = 16,
+                .textColor = storCryptLocked ? COLOR_WARN : COLOR_GOOD }));
+        }
+        CLAY_TEXT(storCryptDetail, CLAY_TEXT_CONFIG({
+            .fontId = FONT_ID_BODY, .fontSize = 14, .textColor = COLOR_MUTED }));
+        if (storCryptLocked) {
+            CLAY(CLAY_ID("StorCryptRow"), { .layout = {
+                .sizing = { .width = CLAY_SIZING_GROW(0) },
+                .childGap = 10,
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+            } }) {
+                TextInputBox(CLAY_ID("StorCryptPass"), storCryptPass,
+                    CLAY_STRING("array passphrase"), 26);
+                SmallButton(CLAY_ID("StorUnlockBtn"),
+                    storCryptBusy ? CLAY_STRING("Unlocking...") : CLAY_STRING("Unlock"),
+                    storCryptBusy ? COLOR_MUTED : COLOR_ACCENT, HandlePageButton,
+                    (void *)(intptr_t)PACT_PACK(PACT_STOR_UNLOCK, 0));
+            }
+        }
+    }
+}
+
 void StoragePage(void) {
+    if (storCryptShown) {
+        StorCryptCard();
+    }
     CLAY(CLAY_ID("StorageRow"), { .layout = {
         .sizing = { .width = CLAY_SIZING_GROW(0) }, .childGap = 16 } }) {
         StorVolumesCard();

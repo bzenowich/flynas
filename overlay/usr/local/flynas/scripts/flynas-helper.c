@@ -25,6 +25,7 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <grp.h>
+#include <syslog.h>
 
 #define MAX_NAME_LEN 32
 #define MAX_SHELL_LEN 64
@@ -39,6 +40,7 @@
 #define HAMMER2_CMD "/sbin/hammer2"
 #define UMOUNT_CMD "/sbin/umount"
 #define FSTAB_PATH "/etc/fstab"
+#define FLCRYPT_RC "/usr/local/etc/rc.d/flcrypt"
 #define DATA_ROOT "/data"
 #define SERVICE_CMD "/usr/sbin/service"
 #define RCCONF_PATH "/etc/rc.conf"
@@ -1531,6 +1533,42 @@ static int do_netbridge_down(void)
     return 0;
 }
 
+/*
+ * Encrypted array (flcrypt).  Both go through the rc.d script so the
+ * boot path and the unlock page share one implementation; "one..." works
+ * whether or not flcrypt_enable is set.  cryptunlock passes stdin (the
+ * passphrase, one line) through to "flcrypt open -P -" and logs each
+ * attempt with the caller's exit code: 0 unlocked, 2 wrong passphrase,
+ * 3 too few members opened.
+ */
+static int do_cryptstatus(void)
+{
+    struct stat st;
+    if (stat(FLCRYPT_RC, &st) != 0) {
+        printf("state=unavailable\n");
+        return 0;
+    }
+    char *argv[] = { "flcrypt", "onestatus", NULL };
+    return run_root(FLCRYPT_RC, argv);
+}
+
+static int do_cryptunlock(const char *who)
+{
+    char *argv[] = { "flcrypt", "oneunlock", NULL };
+    int rc;
+
+    if (who != NULL && !valid_name(who))
+        die("invalid user name");
+    rc = run_root(FLCRYPT_RC, argv);
+    openlog("flynas", LOG_PID, LOG_AUTH);
+    syslog(rc == 0 ? LOG_NOTICE : LOG_WARNING,
+        "storage unlock by %s: %s", who ? who : "?",
+        rc == 0 ? "unlocked" : rc == 2 ? "wrong passphrase" :
+        rc == 3 ? "too few members opened" : "failed");
+    closelog();
+    return rc;
+}
+
 int main(int argc, char *argv[])
 {
     int rc;
@@ -1730,6 +1768,10 @@ int main(int argc, char *argv[])
             die("invalid volume label");
         rc = do_snaplist(argv[2]);
 
+    } else if (strcmp(cmd, "cryptstatus") == 0) {
+        rc = do_cryptstatus();
+    } else if (strcmp(cmd, "cryptunlock") == 0) {
+        rc = do_cryptunlock(argc >= 3 ? argv[2] : NULL);
     } else if (strcmp(cmd, "backupsync") == 0) {
         if (argc != 2)
             die("usage: flynas-helper backupsync");

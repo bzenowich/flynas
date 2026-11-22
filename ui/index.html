@@ -665,6 +665,7 @@
         if (action === PACT_CLIENT_SELECT) { selectClient(arg); return; }
         if (action === PACT_GRANT_TOGGLE) { toggleGrant(arg); return; }
         if (action === PACT_GRANT_ROLE) { toggleRole(arg); return; }
+        if (action === PACT_STOR_UNLOCK) { handleStorageAction(action, arg); return; }
         if (action >= 36) {
             handleVmAction(action, arg);
             return;
@@ -761,7 +762,11 @@
     // ----------------------------------------------------------------
     const PAGE_STORAGE = 4;
     const PACT_VOL_CREATE = 10, PACT_VOL_DELETE = 11, PACT_VOL_SCRUB = 12,
-          PACT_DISK_TOGGLE = 13, PACT_SCRUB_TOGGLE = 14;
+          PACT_DISK_TOGGLE = 13, PACT_SCRUB_TOGGLE = 14, PACT_STOR_UNLOCK = 51;
+    const FOCUS_CRYPT_PASS = 26;
+    // Encrypted array (flcrypt): status from /api/storage/encryption;
+    // the passphrase stays here and only bullets go to the C side.
+    let storCrypt = null, storCryptPass = '', storCryptBusy = false;
 
     let storVolumes = [], storDisks = [];
     let storSelected = new Set();   // disk names picked for a new volume
@@ -803,12 +808,30 @@
         instance.exports.SetStorInput(inp.off, inp.len);
         const err = write(storError);
         instance.exports.SetStorError(err.off, err.len);
+        const c = storCrypt;
+        const shown = !!c && ['locked', 'partial', 'unlocked'].includes(c.state);
+        const locked = shown && (c.state !== 'unlocked' || !c.mounted);
+        let state = '', detail = '';
+        if (shown) {
+            state = c.state === 'unlocked' ? (c.mounted ? 'unlocked' : 'open, not mounted')
+                  : c.state === 'partial' ? 'partly unlocked' : 'locked';
+            const where = c.label ? c.label + (c.mountpoint ? ' on ' + c.mountpoint : '') : 'array';
+            detail = where + ': ' + c.open + ' of ' + c.members + ' members open'
+                + (c.state === 'unlocked' && c.open < c.members ? ' (degraded)' : '')
+                + (locked ? '; ' + c.need + ' needed to mount' : '');
+        }
+        const cs = write(state), cd = write(detail),
+              cp = write('\u2022'.repeat(storCryptPass.length));
+        instance.exports.SetStorCrypt(shown ? 1 : 0, locked ? 1 : 0, storCryptBusy ? 1 : 0,
+            cs.off, cs.len, cd.off, cd.len, cp.off, cp.len);
     }
 
     async function loadStorage() {
         try {
-            const [vols, disks] = await Promise.all([
-                getJSON('/api/volumes'), getJSON('/api/disks')]);
+            const [vols, disks, crypt] = await Promise.all([
+                getJSON('/api/volumes'), getJSON('/api/disks'),
+                getJSON('/api/storage/encryption').catch(() => null)]);
+            storCrypt = crypt && crypt.state ? crypt : null;
             storVolumes = Array.isArray(vols.volumes) ? vols.volumes : [];
             storDisks = Array.isArray(disks.disks) ? disks.disks : [];
             const freeNames = new Set(storDisks.filter(d => !d.volume && !d.system).map(d => d.name));
@@ -826,8 +849,33 @@
         await loadStorage();
     }
 
+    async function storageUnlock() {
+        if (storCryptBusy) return;
+        if (!storCryptPass) {
+            storError = 'enter the array passphrase';
+            syncStorage();
+            return;
+        }
+        const passphrase = storCryptPass;
+        storCryptPass = '';
+        storCryptBusy = true;
+        storError = '';
+        syncStorage();
+        try {
+            const { ok, data } = await postJSON('/api/storage/unlock', { passphrase });
+            if (!ok) storError = data.error || 'unlock failed';
+        } catch (err) {
+            storError = 'unlock failed: ' + err;
+        }
+        storCryptBusy = false;
+        await loadStorage();
+    }
+
     function handleStorageAction(action, arg) {
         switch (action) {
+            case PACT_STOR_UNLOCK:
+                storageUnlock();
+                break;
             case PACT_VOL_CREATE:
                 if (storInput && storSelected.size > 0) {
                     const name = storInput;
@@ -864,6 +912,25 @@
     }
 
     function handleStorageKey(event) {
+        if (accFocus === FOCUS_CRYPT_PASS) {
+            if (event.ctrlKey || event.metaKey || event.altKey) return;
+            if (event.key === 'Enter') {
+                storageUnlock();
+            } else if (event.key === 'Backspace') {
+                storCryptPass = storCryptPass.slice(0, -1);
+                syncStorage();
+            } else if (event.key === 'Escape') {
+                accFocus = -1;
+                instance.exports.SetAccountsFocus(-1);
+            } else if (event.key.length === 1 && storCryptPass.length < 256) {
+                storCryptPass += event.key;
+                syncStorage();
+            } else {
+                return;
+            }
+            event.preventDefault();
+            return;
+        }
         if (accFocus !== 2) return;
         if (event.ctrlKey || event.metaKey || event.altKey) return;
         if (event.key === 'Enter') {

@@ -32,15 +32,40 @@ rcvar="flcrypt_enable"
 start_cmd="flcrypt_start"
 stop_cmd="flcrypt_stop"
 status_cmd="flcrypt_status"
-extra_commands="status"
+unlock_cmd="flcrypt_unlock"
+extra_commands="status unlock"
 command="/usr/local/sbin/flcrypt"
+
+# Exit codes of unlock (the FlyNAS helper passes them on; rc.subr would
+# fold them into 0/1, so unlock and status bypass run_rc_command):
+#   0 open (and mounted, if flcrypt_mount is set)   2 wrong passphrase
+#   3 fewer than flcrypt_min members opened          1 anything else
+
+flcrypt_nopen()
+{
+    ls /dev/mapper/ 2>/dev/null | grep -c "^${flcrypt_prefix}[0-9]"
+}
+
+flcrypt_want()
+{
+    set -- ${flcrypt_devices}
+    n=$#
+    want=${flcrypt_min:-$((n / 2 + 1))}
+    [ "$want" = 0 ] && want=$n
+}
+
+flcrypt_mounted()
+{
+    set -- ${flcrypt_mount}
+    [ $# -eq 2 ] && mount | grep -q " on $2 (hammer2"
+}
 
 flcrypt_mount_array()
 {
     set -- ${flcrypt_mount}
     [ $# -eq 2 ] || return 0
     label=$1; mp=$2
-    mount | grep -q " on ${mp} (hammer2" && return 0
+    flcrypt_mounted && return 0
     spec=""
     for m in /dev/mapper/${flcrypt_prefix}[0-9]*; do
         [ -e "$m" ] || continue
@@ -48,15 +73,26 @@ flcrypt_mount_array()
     done
     [ -n "$spec" ] || return 1
     mkdir -p "$mp"
-    mount -t hammer2 "${spec}@${label}" "$mp" && echo "flcrypt: ${label} on ${mp}"
+    mount -t hammer2 "${spec}@${label}" "$mp" || return 1
+    echo "flcrypt: ${label} on ${mp}"
+}
+
+# After an open: mount when enough members are open.
+flcrypt_finish()
+{
+    flcrypt_want
+    have=$(flcrypt_nopen)
+    if [ "$have" -lt "$want" ]; then
+        echo "flcrypt: only ${have} of ${n} members open; not mounting"
+        return 3
+    fi
+    [ "$have" -lt "$n" ] && echo "flcrypt: ${have} of ${n} members open; the array will be degraded"
+    flcrypt_mount_array
 }
 
 flcrypt_start()
 {
     [ -n "${flcrypt_devices}" ] || { echo "flcrypt: flcrypt_devices is empty"; return 1; }
-    n=$(echo ${flcrypt_devices} | wc -w)
-    want=${flcrypt_min:-$((n / 2 + 1))}
-    [ "$want" = 0 ] && want=$n
     if [ -n "${flcrypt_keyfile}" ] && [ -r "${flcrypt_keyfile}" ]; then
         ${command} open -p "${flcrypt_prefix}" -k "${flcrypt_keyfile}" ${flcrypt_devices}
     elif [ -t 0 ] && [ -c /dev/tty ]; then
@@ -72,13 +108,24 @@ flcrypt_start()
         echo "flcrypt: no keyfile and no console; the array stays locked (unlock it from FlyNAS)"
         return 0
     fi
-    have=$(ls /dev/mapper/ 2>/dev/null | grep -c "^${flcrypt_prefix}[0-9]")
-    if [ "$have" -lt "$want" ]; then
-        echo "flcrypt: only ${have} of ${n} members open; not mounting"
-        return 1
+    flcrypt_finish
+}
+
+# unlock: the passphrase on stdin (one line), as the FlyNAS unlock page
+# sends it through flynas-helper.
+flcrypt_unlock()
+{
+    [ -n "${flcrypt_devices}" ] || { echo "flcrypt: flcrypt_devices is empty"; return 1; }
+    if flcrypt_mounted; then
+        echo "flcrypt: already unlocked and mounted"
+        return 0
     fi
-    [ "$have" -lt "$n" ] && echo "flcrypt: ${have} of ${n} members open; the array will be degraded"
-    flcrypt_mount_array
+    # Members left open by an earlier partial unlock: start again
+    [ "$(flcrypt_nopen)" -gt 0 ] && ${command} close -a > /dev/null
+    ${command} open -p "${flcrypt_prefix}" -P - ${flcrypt_devices}
+    rc=$?
+    [ $rc -eq 2 ] && { echo "flcrypt: wrong passphrase"; return 2; }
+    flcrypt_finish
 }
 
 flcrypt_stop()
@@ -90,11 +137,26 @@ flcrypt_stop()
     ${command} close -a
 }
 
+# status: key=value lines for FlyNAS (and people).
 flcrypt_status()
 {
-    ls /dev/mapper/ 2>/dev/null | grep "^${flcrypt_prefix}[0-9]" | sed 's/^/open: /'
+    flcrypt_want
+    have=$(flcrypt_nopen)
     set -- ${flcrypt_mount}
-    [ $# -eq 2 ] && mount | grep " on $2 (hammer2"
+    label=${1:-}; mp=${2:-}
+    mounted=0; flcrypt_mounted && mounted=1
+    if [ -z "${flcrypt_devices}" ]; then state=unconfigured
+    elif [ "$have" -eq 0 ]; then state=locked
+    elif [ "$have" -lt "$want" ]; then state=partial
+    else state=unlocked; fi
+    echo "state=${state}"
+    echo "members=${n}"
+    echo "open=${have}"
+    echo "need=${want}"
+    echo "mounted=${mounted}"
+    echo "label=${label}"
+    echo "mountpoint=${mp}"
+    [ -n "${flcrypt_keyfile}" ] && echo "keyfile=1" || echo "keyfile=0"
     return 0
 }
 
@@ -105,4 +167,8 @@ load_rc_config $name
 : ${flcrypt_prefix:="h2c"}
 : ${flcrypt_mount:=""}
 : ${flcrypt_min:=""}
+case "$1" in
+unlock|oneunlock|forceunlock)	flcrypt_unlock; exit $? ;;
+status|onestatus|forcestatus)	flcrypt_status; exit $? ;;
+esac
 run_rc_command "$1"

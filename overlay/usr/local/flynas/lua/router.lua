@@ -144,6 +144,14 @@ local routes = {
         storage_api.create(read_body())
     end,
 
+    ["GET:storage/encryption"] = function()
+        storage_api.encryption()
+    end,
+
+    ["POST:storage/unlock"] = function()
+        storage_api.unlock(read_body())
+    end,
+
     -- Backup
     ["GET:snapshots"] = function()
         backup_api.list_snapshots()

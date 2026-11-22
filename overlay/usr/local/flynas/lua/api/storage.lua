@@ -322,4 +322,70 @@ function _M.scrub_schedule(vol_id, body)
     json.response({ status = "ok" })
 end
 
+-- Encrypted array (flcrypt, docs/encryption.md §8.3).
+local function crypt_view(st)
+    return {
+        state = st.state or "unavailable",   -- unconfigured|locked|partial|unlocked
+        members = tonumber(st.members) or 0,
+        open = tonumber(st.open) or 0,
+        need = tonumber(st.need) or 0,
+        mounted = st.mounted == "1",
+        label = st.label ~= "" and st.label or nil,
+        mountpoint = st.mountpoint ~= "" and st.mountpoint or nil,
+        keyfile = st.keyfile == "1",
+    }
+end
+
+-- GET /api/storage/encryption
+function _M.encryption()
+    local st = exec.crypt_status()
+    if not st then
+        json.response({ error = "status unavailable" }, 500)
+        return
+    end
+    json.response(crypt_view(st))
+end
+
+-- POST /api/storage/unlock  { passphrase }
+-- Admins only.  Each attempt costs about a second of PBKDF2 per member
+-- (in parallel); on top, at most 5 failures per 5 minutes per user.
+local UNLOCK_MAX_FAILS, UNLOCK_WINDOW = 5, 300
+
+function _M.unlock(body)
+    local user = ngx.ctx.user
+    if not user or user.is_admin ~= 1 then
+        json.response({ error = "admin only" }, 403)
+        return
+    end
+    local pass = body and body.passphrase
+    if type(pass) ~= "string" or #pass == 0 or #pass > 1024 or pass:find("[%z\r\n]") then
+        json.response({ error = "passphrase required (one line, at most 1024 bytes)" }, 400)
+        return
+    end
+    local dict = ngx.shared.rate_limit
+    local fkey = "unlock_fail:" .. user.id
+    if dict and (dict:get(fkey) or 0) >= UNLOCK_MAX_FAILS then
+        json.response({ error = "too many failed attempts; wait a few minutes" }, 429)
+        return
+    end
+    local code, out = exec.crypt_unlock(user.username, pass)
+    pass = nil
+    body.passphrase = nil
+    if code == 2 and dict then
+        dict:incr(fkey, 1, 0, UNLOCK_WINDOW)
+    elseif code == 0 and dict then
+        dict:delete(fkey)
+    end
+    local st = crypt_view(exec.crypt_status() or {})
+    if code == 0 then
+        json.response({ status = "ok", encryption = st, message = out })
+    elseif code == 2 then
+        json.response({ error = "wrong passphrase", encryption = st }, 403)
+    elseif code == 3 then
+        json.response({ error = "too few members opened: " .. (out or ""), encryption = st }, 409)
+    else
+        json.response({ error = "unlock failed: " .. (out or "unknown"), encryption = st }, 500)
+    end
+end
+
 return _M

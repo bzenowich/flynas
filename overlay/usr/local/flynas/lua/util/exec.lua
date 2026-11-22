@@ -31,12 +31,57 @@ local function run(args)
     return run_shell(cmd)
 end
 
-local function run_with_stdin(args, input)
-    local cmd = "printf '%s' '" .. input:gsub("'", "'\\''") .. "' | " .. HELPER
+-- Run the helper with INPUT on its stdin.  The secret goes through a
+-- pipe, never onto a command line (where ps would show it); the output
+-- is collected in a private temp file.  Returns exit code, output.
+local function run_stdin_code(args, input)
+    local out = os.tmpname()
+    local cmd = HELPER
     for _, arg in ipairs(args) do
         cmd = cmd .. " " .. arg
     end
-    return run_shell(cmd)
+    cmd = cmd .. " > " .. out .. ' 2>&1; printf "\\nEXIT:%d" "$?" >> ' .. out
+    local pipe = io.popen(cmd, "w")
+    if not pipe then
+        os.remove(out)
+        return nil, "popen failed"
+    end
+    pipe:write(input)
+    pipe:close()
+    local f = io.open(out, "r")
+    local output = f and f:read("*a") or ""
+    if f then f:close() end
+    os.remove(out)
+    local code = tonumber(output:match("\nEXIT:(%d+)%s*$"))
+    output = output:gsub("\n?EXIT:%d+%s*$", ""):gsub("%s+$", "")
+    return code, output
+end
+
+local function run_with_stdin(args, input)
+    local code, output = run_stdin_code(args, input)
+    if code == 0 then
+        return true
+    end
+    return nil, output ~= "" and output or ("exit code " .. (code or "unknown"))
+end
+
+-- Encrypted array (flcrypt).  Status: table of the key=value lines.
+function _M.crypt_status()
+    local pipe = io.popen(HELPER .. " cryptstatus 2>/dev/null", "r")
+    if not pipe then return nil end
+    local out = pipe:read("*a")
+    pipe:close()
+    local st = {}
+    for k, v in out:gmatch("([%w_]+)=([^\n]*)") do
+        st[k] = v
+    end
+    return st
+end
+
+-- Returns the exit code (0 unlocked, 2 wrong passphrase, 3 too few
+-- members) and the script's output.
+function _M.crypt_unlock(username, passphrase)
+    return run_stdin_code({ "cryptunlock", username }, passphrase .. "\n")
 end
 
 function _M.user_add(username, shell)
