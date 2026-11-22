@@ -1,0 +1,108 @@
+#!/bin/sh
+#
+# flcrypt — unlock the encrypted RAID6 members at boot and mount the array.
+#
+# rc.conf:
+#   flcrypt_enable="YES"
+#   flcrypt_devices="/dev/da0s1 /dev/da1s1 /dev/da2s1 /dev/da3s1"
+#                       # any order: each member's header says which it is
+#   flcrypt_keyfile=""  # unattended boot (keyfile on a USB stick, say);
+#                       # empty: ask on the console, or leave the array
+#                       # locked for the FlyNAS unlock page when no one is
+#                       # at the console
+#   flcrypt_prefix="h2c"        # members appear as /dev/mapper/h2c0 ...
+#   flcrypt_mount=""    # "LABEL /mountpoint", e.g. "DATA /data": mount the
+#                       # RAID6 array once the members are open
+#   flcrypt_min=""      # members that must open before mounting; default
+#                       # a majority (n/2+1), which HAMMER2's v3 header
+#                       # quorum needs to mount (3 of 4); 0 = all
+#
+# A failed member is not fatal: the array mounts degraded, as with a
+# missing disk.  stop unmounts the array and closes every flcrypt mapping.
+
+# PROVIDE: flcrypt
+# REQUIRE: FILESYSTEMS kld
+# BEFORE: flynas
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="flcrypt"
+rcvar="flcrypt_enable"
+start_cmd="flcrypt_start"
+stop_cmd="flcrypt_stop"
+status_cmd="flcrypt_status"
+extra_commands="status"
+command="/usr/local/sbin/flcrypt"
+
+flcrypt_mount_array()
+{
+    set -- ${flcrypt_mount}
+    [ $# -eq 2 ] || return 0
+    label=$1; mp=$2
+    mount | grep -q " on ${mp} (hammer2" && return 0
+    spec=""
+    for m in /dev/mapper/${flcrypt_prefix}[0-9]*; do
+        [ -e "$m" ] || continue
+        spec="${spec:+${spec}:}${m}"
+    done
+    [ -n "$spec" ] || return 1
+    mkdir -p "$mp"
+    mount -t hammer2 "${spec}@${label}" "$mp" && echo "flcrypt: ${label} on ${mp}"
+}
+
+flcrypt_start()
+{
+    [ -n "${flcrypt_devices}" ] || { echo "flcrypt: flcrypt_devices is empty"; return 1; }
+    n=$(echo ${flcrypt_devices} | wc -w)
+    want=${flcrypt_min:-$((n / 2 + 1))}
+    [ "$want" = 0 ] && want=$n
+    if [ -n "${flcrypt_keyfile}" ] && [ -r "${flcrypt_keyfile}" ]; then
+        ${command} open -p "${flcrypt_prefix}" -k "${flcrypt_keyfile}" ${flcrypt_devices}
+    elif [ -t 0 ] && [ -c /dev/tty ]; then
+        tries=0
+        while :; do
+            ${command} open -p "${flcrypt_prefix}" ${flcrypt_devices}
+            rc=$?
+            [ $rc -ne 2 ] && break
+            tries=$((tries + 1))
+            [ $tries -ge 3 ] && break
+        done
+    else
+        echo "flcrypt: no keyfile and no console; the array stays locked (unlock it from FlyNAS)"
+        return 0
+    fi
+    have=$(ls /dev/mapper/ 2>/dev/null | grep -c "^${flcrypt_prefix}[0-9]")
+    if [ "$have" -lt "$want" ]; then
+        echo "flcrypt: only ${have} of ${n} members open; not mounting"
+        return 1
+    fi
+    [ "$have" -lt "$n" ] && echo "flcrypt: ${have} of ${n} members open; the array will be degraded"
+    flcrypt_mount_array
+}
+
+flcrypt_stop()
+{
+    set -- ${flcrypt_mount}
+    if [ $# -eq 2 ] && mount | grep -q " on $2 (hammer2"; then
+        umount "$2" || { echo "flcrypt: $2 is busy"; return 1; }
+    fi
+    ${command} close -a
+}
+
+flcrypt_status()
+{
+    ls /dev/mapper/ 2>/dev/null | grep "^${flcrypt_prefix}[0-9]" | sed 's/^/open: /'
+    set -- ${flcrypt_mount}
+    [ $# -eq 2 ] && mount | grep " on $2 (hammer2"
+    return 0
+}
+
+load_rc_config $name
+: ${flcrypt_enable:="NO"}
+: ${flcrypt_devices:=""}
+: ${flcrypt_keyfile:=""}
+: ${flcrypt_prefix:="h2c"}
+: ${flcrypt_mount:=""}
+: ${flcrypt_min:=""}
+run_rc_command "$1"

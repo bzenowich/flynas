@@ -61,6 +61,14 @@ cc -o /usr/local/flynas/bin/flynas-helper /usr/local/flynas/scripts/flynas-helpe
 chgrp flynas /usr/local/flynas/bin/flynas-helper
 chmod 4750 /usr/local/flynas/bin/flynas-helper
 echo "helper rebuilt: $(ls -l /usr/local/flynas/bin/flynas-helper)"
+# flcrypt (encrypted RAID6 members); a failed build must not stop the deploy
+if cc -O2 -Wall -I/usr/include/priv -o /usr/local/sbin/flcrypt \
+    /usr/local/flynas/src/flcrypt/flcrypt.c \
+    -L/usr/lib/priv -lprivate_crypto -ldevmapper -lprop -lutil; then
+    echo "flcrypt rebuilt"
+else
+    echo "WARNING: flcrypt build failed"
+fi
 '
 
 if [ "$restart" -eq 1 ]; then
