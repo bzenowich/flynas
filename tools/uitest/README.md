@@ -64,7 +64,13 @@ Preconditions (seed via API before running, clean up after):
   vbd2-vbd4 free. It ends with a RAID6 volume `pool` on vbd1-4, after
   remounting it without vbd4 (degraded), checking the member view
   (health line, `FAILED` member, Re-add button) and re-adding vbd4
-  through the UI. Needs the current hammer2 module on h2dev: the Oct 4
+  through the UI. Then it deletes `pool` and makes vbd1-4 an encrypted
+  volume `vault` (Encrypt toggle, passphrase mismatch caught, masked
+  fields, recovery key card), checks that the recovery key and the
+  passphrase both unlock it (`service flcrypt oneunlock`), and deletes
+  it, so it ends with no volumes and no flcrypt config. h2dev's stock
+  `dm_target_crypt` has no Adiantum, so the volume is AES-XTS there.
+  Needs the current hammer2 module on h2dev: the Oct 4
   `/boot/kernel/hammer2.ko` panics in `volume-list` on a degraded mount.
   Remove all volumes afterwards — fstab entries pointing at harness
   scratch disks break the next boot when the harness regenerates them.

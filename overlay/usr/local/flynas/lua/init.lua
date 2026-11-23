@@ -66,6 +66,8 @@ migrate_column("sessions", "state", "TEXT DEFAULT 'active'")
 migrate_column("vms", "volume", "TEXT")
 -- Volumes: 'raid6' (4+ disks) or 'single' (one disk); NULL = older volume
 migrate_column("volumes", "raid", "TEXT")
+-- Volumes: 1 = the flcrypt (encrypted) array
+migrate_column("volumes", "encrypted", "INTEGER DEFAULT 0")
 -- VMs: which app template this VM was installed from (NULL = manual)
 migrate_column("vms", "app_template", "TEXT")
 -- VMs: whether the app VM's cloud-init seed has been built (first Start).

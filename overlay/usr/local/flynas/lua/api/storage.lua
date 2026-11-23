@@ -234,7 +234,7 @@ function _M.list()
     end
 
     local vols = conn:query(
-        "SELECT id, name, mountpoint, root_device, scrub_enabled, created_at, raid FROM volumes"
+        "SELECT id, name, mountpoint, root_device, scrub_enabled, created_at, raid, encrypted FROM volumes"
     ) or {}
     for _, v in ipairs(vols) do
         volume_with_usage(conn, v)
@@ -254,7 +254,7 @@ function _M.get(vol_id)
     end
 
     local vol = conn:query_one(
-        "SELECT id, name, mountpoint, root_device, scrub_enabled, created_at, raid " ..
+        "SELECT id, name, mountpoint, root_device, scrub_enabled, created_at, raid, encrypted " ..
         "FROM volumes WHERE id = ?", vol_id
     )
     if not vol then
@@ -270,7 +270,9 @@ function _M.get(vol_id)
     json.response(vol)
 end
 
--- POST /api/volumes  { name, disks: ["vbd1", ...] }
+-- POST /api/volumes  { name, disks: ["vbd1", ...], encrypt?, passphrase? }
+-- encrypt: an flcrypt RAID6 volume (4+ disks, admins only); the reply
+-- carries recovery_key, shown once.
 -- DragonFly 6.4 has no hammer2 volume-add/del: the disk set is
 -- fixed at creation, so all member disks are passed up front.
 function _M.create(body)
@@ -300,6 +302,25 @@ function _M.create(body)
         return
     end
     local raid = ndisks >= 4 and "raid6" or "single"
+    local pass = body.passphrase
+    body.passphrase = nil
+    if body.encrypt then
+        local user = ngx.ctx.user
+        if not user or user.is_admin ~= 1 then
+            json.response({ error = "admin only" }, 403)
+            return
+        end
+        if ndisks < 4 then
+            json.response({ error = "an encrypted volume is RAID6: it needs at least 4 disks" }, 400)
+            return
+        end
+        -- 1 s of PBKDF2 per guess: 16+ characters (four or more random
+        -- words) is out of reach of offline guessing
+        if type(pass) ~= "string" or #pass < 16 or #pass > 1024 or pass:find("[%z\r\n]") then
+            json.response({ error = "the passphrase must be one line of 16 to 1024 characters" }, 400)
+            return
+        end
+    end
 
     local conn, err = db.open(DB_PATH)
     if not conn then
@@ -316,7 +337,21 @@ function _M.create(body)
 
     -- Helper re-checks that the disks are unused and formats them
     local disklist = table.concat(body.disks, ",")
-    local ok, exec_err = exec.vol_create(body.name, disklist)
+    local ok, exec_err, recovery, cipher
+    if body.encrypt then
+        local code, out = exec.crypt_create(body.name, disklist, pass)
+        pass = nil
+        out = out or ""
+        recovery = out:match("\nrecovery (%S+)") or out:match("^recovery (%S+)")
+        cipher = out:match("cipher (%S+)")
+        if code == 0 and recovery then
+            ok = true
+        else
+            exec_err = out:gsub("flynas%-helper: ", ""):match("[^\n]+")
+        end
+    else
+        ok, exec_err = exec.vol_create(body.name, disklist)
+    end
     if not ok then
         conn:close()
         ngx.log(ngx.ERR, "volcreate failed: ", exec_err)
@@ -330,9 +365,9 @@ function _M.create(body)
         ids[i] = disk_id(d)
     end
     local rows, db_err = conn:query(
-        "INSERT INTO volumes (name, mountpoint, root_device, raid) VALUES (?, ?, ?, ?) " ..
-        "RETURNING id, name, mountpoint, root_device, scrub_enabled, created_at, raid",
-        body.name, mountpoint, ids[1], raid
+        "INSERT INTO volumes (name, mountpoint, root_device, raid, encrypted) VALUES (?, ?, ?, ?, ?) " ..
+        "RETURNING id, name, mountpoint, root_device, scrub_enabled, created_at, raid, encrypted",
+        body.name, mountpoint, ids[1], raid, body.encrypt and 1 or 0
     )
     if not rows then
         conn:close()
@@ -351,6 +386,12 @@ function _M.create(body)
     volume_with_usage(conn, vol)
     conn:close()
 
+    if recovery then
+        -- shown once: the helper does not keep it and neither do we
+        vol.recovery_key = recovery
+        vol.cipher = cipher
+        ngx.header["Cache-Control"] = "no-store"
+    end
     json.response(vol, 201)
 end
 

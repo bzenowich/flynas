@@ -276,6 +276,8 @@ CLAY_WASM_EXPORT("TakeAction") int TakeAction(void) {
 #define PACT_VM_CONSOLE      47
 #define PACT_STOR_UNLOCK     51
 #define PACT_VOL_READD       52
+#define PACT_STOR_ENCRYPT    53   // toggle "Encrypt" on the create form
+#define PACT_STOR_RK_DONE    54   // recovery key written down: hide it
 // Low 6 bits = action code, remaining bits = row id
 #define PACT_PACK(action, arg) ((action) | ((arg) << 6))
 
@@ -528,6 +530,27 @@ void SetStorCrypt(bool shown, bool locked, bool busy,
     storCryptState = poolString(stateOff, stateLen);
     storCryptDetail = poolString(detailOff, detailLen);
     storCryptPass = poolString(passOff, passLen);
+}
+
+// Create form: encrypt toggle and passphrase fields (masked by JS);
+// canEncrypt = no encrypted array yet (one per box).  Recovery key:
+// shown once after an encrypted create, until dismissed.
+static bool storEncCan, storEncOn, storCreating;
+static Clay_String storEncPass, storEncPass2, storRkName, storRkKey;
+
+CLAY_WASM_EXPORT("SetStorEncrypt")
+void SetStorEncrypt(bool can, bool on, bool creating,
+                    uint32_t passOff, uint32_t passLen,
+                    uint32_t pass2Off, uint32_t pass2Len,
+                    uint32_t rkNameOff, uint32_t rkNameLen,
+                    uint32_t rkKeyOff, uint32_t rkKeyLen) {
+    storEncCan = can;
+    storEncOn = on;
+    storCreating = creating;
+    storEncPass = poolString(passOff, passLen);
+    storEncPass2 = poolString(pass2Off, pass2Len);
+    storRkName = poolString(rkNameOff, rkNameLen);
+    storRkKey = poolString(rkKeyOff, rkKeyLen);
 }
 
 void HandleVolDelete(Clay_ElementId elementId, Clay_PointerData pointerInfo, void *userData) {
@@ -1666,8 +1689,41 @@ void StorDisksCard(void) {
             .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
         } }) {
             TextInputBox(CLAY_ID("StorInput"), storInput, CLAY_STRING("volume name"), 2);
-            SmallButton(CLAY_ID("StorCreateBtn"), CLAY_STRING("Create"), COLOR_ACCENT,
+            SmallButton(CLAY_ID("StorCreateBtn"),
+                storCreating ? CLAY_STRING("Creating...") : CLAY_STRING("Create"),
+                storCreating ? COLOR_MUTED : COLOR_ACCENT,
                 HandlePageButton, (void *)(intptr_t)PACT_PACK(PACT_VOL_CREATE, 0));
+        }
+        if (storEncCan) {
+            CLAY(CLAY_ID("StorEncRow"), {
+                .layout = {
+                    .childGap = 8,
+                    .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                },
+                .userData = FrameAllocateCustomData((CustomHTMLData) { .cursorPointer = true }),
+            }) {
+                Clay_OnHover(HandlePageButton,
+                    (void *)(intptr_t)PACT_PACK(PACT_STOR_ENCRYPT, 0));
+                CLAY_TEXT(storEncOn ? CLAY_STRING("[x]") : CLAY_STRING("[ ]"),
+                    CLAY_TEXT_CONFIG({
+                        .fontId = FONT_ID_MONO, .fontSize = 15,
+                        .textColor = storEncOn ? COLOR_ACCENT : COLOR_MUTED,
+                        .userData = FrameAllocateCustomData((CustomHTMLData) { .disablePointerEvents = true }),
+                    }));
+                CLAY_TEXT(CLAY_STRING("Encrypt (RAID6, 4+ disks)"), CLAY_TEXT_CONFIG({
+                    .fontId = FONT_ID_BODY, .fontSize = 14, .textColor = COLOR_TEXT,
+                    .userData = FrameAllocateCustomData((CustomHTMLData) { .disablePointerEvents = true }),
+                }));
+            }
+            if (storEncOn) {
+                TextInputBox(CLAY_ID("StorEncPass"), storEncPass,
+                    CLAY_STRING("passphrase (16+ characters)"), 27);
+                TextInputBox(CLAY_ID("StorEncPass2"), storEncPass2,
+                    CLAY_STRING("repeat passphrase"), 28);
+                CLAY_TEXT(CLAY_STRING("Every boot needs this passphrase (or the recovery key) to open the volume."),
+                    CLAY_TEXT_CONFIG({ .fontId = FONT_ID_BODY, .fontSize = 13,
+                        .textColor = COLOR_MUTED }));
+            }
         }
     }
 }
@@ -1703,7 +1759,25 @@ void StorCryptCard(void) {
     }
 }
 
+void StorRecoveryCard(void) {
+    CARD("StorRecoveryCard") {
+        CardTitle(CLAY_STRING("Recovery key"));
+        CLAY_TEXT(storRkName, CLAY_TEXT_CONFIG({
+            .fontId = FONT_ID_BODY, .fontSize = 15, .textColor = COLOR_TEXT }));
+        CLAY_TEXT(storRkKey, CLAY_TEXT_CONFIG({
+            .fontId = FONT_ID_MONO, .fontSize = 20, .textColor = COLOR_WARN }));
+        CLAY_TEXT(CLAY_STRING("It opens the volume if the passphrase is lost. Write it down and keep it off this box: it is not stored and will not be shown again."),
+            CLAY_TEXT_CONFIG({ .fontId = FONT_ID_BODY, .fontSize = 14, .textColor = COLOR_MUTED }));
+        SmallButton(CLAY_ID("StorRkDoneBtn"), CLAY_STRING("I have written it down"),
+            COLOR_ACCENT, HandlePageButton,
+            (void *)(intptr_t)PACT_PACK(PACT_STOR_RK_DONE, 0));
+    }
+}
+
 void StoragePage(void) {
+    if (storRkKey.length > 0) {
+        StorRecoveryCard();
+    }
     if (storCryptShown) {
         StorCryptCard();
     }

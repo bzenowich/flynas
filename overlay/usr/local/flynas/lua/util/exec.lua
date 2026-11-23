@@ -84,6 +84,12 @@ function _M.crypt_unlock(username, passphrase)
     return run_stdin_code({ "cryptunlock", username }, passphrase .. "\n")
 end
 
+-- Create the encrypted RAID6 volume; the passphrase goes on stdin.
+-- Returns exit code and output ("mountpoint", "cipher", "recovery" lines).
+function _M.crypt_create(label, disklist, passphrase)
+    return run_stdin_code({ "cryptcreate", label, disklist }, passphrase .. "\n")
+end
+
 function _M.user_add(username, shell)
     return run({ "useradd", username, shell or "/bin/sh" })
 end

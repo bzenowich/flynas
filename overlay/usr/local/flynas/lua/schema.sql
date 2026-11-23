@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS volumes (
     root_device TEXT NOT NULL,
     scrub_enabled INTEGER DEFAULT 1,
     created_at TEXT DEFAULT (datetime('now')),
-    raid TEXT                       -- 'raid6' | 'single' (NULL: made before it was recorded)
+    raid TEXT,                      -- 'raid6' | 'single' (NULL: made before it was recorded)
+    encrypted INTEGER DEFAULT 0     -- 1: the flcrypt array (rc.d/flcrypt mounts it)
 );
 
 CREATE TABLE IF NOT EXISTS volume_disks (

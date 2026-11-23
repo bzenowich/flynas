@@ -27,6 +27,11 @@
 #include <grp.h>
 #include <dirent.h>
 #include <syslog.h>
+#include <errno.h>
+#include <sys/sysctl.h>
+#include <sys/linker.h>
+#include <sys/module.h>
+#include <sys/mman.h>
 
 #define MAX_NAME_LEN 32
 #define MAX_SHELL_LEN 64
@@ -42,6 +47,8 @@
 #define UMOUNT_CMD "/sbin/umount"
 #define FSTAB_PATH "/etc/fstab"
 #define FLCRYPT_RC "/usr/local/etc/rc.d/flcrypt"
+#define FLCRYPT_CMD "/usr/local/sbin/flcrypt"
+#define FLCRYPT_CONF "/etc/rc.conf.d/flcrypt"
 #define DATA_ROOT "/data"
 #define SERVICE_CMD "/usr/sbin/service"
 #define RCCONF_PATH "/etc/rc.conf"
@@ -615,12 +622,21 @@ static int do_volcreate(const char *label, const char *disklist)
 
 /* voldestroy <label>: umount /data/<label>, drop fstab entry.
  * Data on the disks is not wiped; a later volcreate reformats. */
+static int crypt_label(char *, size_t, char *, size_t);
+static int cryptdestroy(const char *);
+
 static int do_voldestroy(const char *label)
 {
     char mountpoint[256];
     int rc;
 
     snprintf(mountpoint, sizeof(mountpoint), "%s/%s", DATA_ROOT, label);
+    {
+        char clabel[256], cmp[256];
+        if (crypt_label(clabel, sizeof(clabel), cmp, sizeof(cmp)) &&
+            strcmp(clabel, label) == 0 && strcmp(cmp, mountpoint) == 0)
+            return cryptdestroy(mountpoint);
+    }
 
     char *umount_args[] = { "umount", mountpoint, NULL };
     rc = run(UMOUNT_CMD, umount_args);
@@ -1975,6 +1991,326 @@ static int do_cryptunlock(const char *who)
     return rc;
 }
 
+/* Run a command as root with INPUT on its stdin; its stdout and stderr
+ * go to OUT (truncated to outsz-1, NUL-terminated).  The input goes
+ * through a pipe, never a command line.  Returns the exit status. */
+static int run_input(const char *path, char *const argv[], const char *input,
+                     char *out, size_t outsz)
+{
+    int in[2], op[2];
+    size_t used = 0;
+    ssize_t n;
+    pid_t pid;
+    int status;
+
+    if (pipe(in) != 0 || pipe(op) != 0)
+        die("pipe failed");
+    pid = fork();
+    if (pid < 0)
+        die("fork failed");
+    if (pid == 0) {
+        dup2(in[0], STDIN_FILENO);
+        dup2(op[1], STDOUT_FILENO);
+        dup2(op[1], STDERR_FILENO);
+        close(in[0]); close(in[1]); close(op[0]); close(op[1]);
+        if (setreuid(0, 0) != 0)
+            _exit(126);
+        execv(path, argv);
+        _exit(127);
+    }
+    close(in[0]);
+    close(op[1]);
+    signal(SIGPIPE, SIG_IGN);
+    if (input != NULL)
+        (void)!write(in[1], input, strlen(input));   /* a line: fits a pipe */
+    close(in[1]);
+    char sink[512];
+    for (;;) {
+        if (used + 1 < outsz)
+            n = read(op[0], out + used, outsz - 1 - used);
+        else
+            n = read(op[0], sink, sizeof(sink));
+        if (n <= 0)
+            break;
+        if (used + 1 < outsz)
+            used += (size_t)n;
+    }
+    out[used] = '\0';
+    close(op[0]);
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+/* Is an encrypted array configured?  (one per box: rc.d/flcrypt has
+ * one set of members and one mapping prefix) */
+static int crypt_conf_get(const char *key, char *val, size_t valsz)
+{
+    static const char *const files[] = { FLCRYPT_CONF, RCCONF_PATH };
+    char line[2048];
+    size_t klen = strlen(key);
+    int found = 0;
+
+    val[0] = '\0';
+    for (int i = 0; i < 2 && !found; i++) {
+        FILE *f = fopen(files[i], "r");
+        if (!f)
+            continue;
+        while (fgets(line, sizeof(line), f)) {
+            char *p = line, *e;
+            while (*p == ' ' || *p == '\t')
+                p++;
+            if (strncmp(p, key, klen) != 0 || p[klen] != '=')
+                continue;
+            p += klen + 1;
+            if (*p == '"' || *p == '\'')
+                p++;
+            snprintf(val, valsz, "%s", p);
+            e = val + strcspn(val, "\"'\n");
+            *e = '\0';
+            found = 1;
+        }
+        fclose(f);
+    }
+    return found && val[0] != '\0';
+}
+
+/*
+ * cryptcreate <label> <disk,...>   (passphrase on stdin, one line)
+ *
+ * An encrypted RAID6 volume (docs/encryption.md §9.1 of hammer2-raid6):
+ * flcrypt format (with a recovery key) on each disk, open them as
+ * /dev/mapper/h2c0..., newfs_hammer2 -R 6 on the mappings, mount on
+ * /data/<label>, and point rc.d/flcrypt at the disks (by /dev/serno
+ * path) with flcrypt_mount="<label> /data/<label>": at boot it opens
+ * them with a keyfile or the console, or leaves them locked for the
+ * unlock card.  No fstab line: nothing but flcrypt can mount it.
+ *
+ * Cipher: Adiantum (xchacha12,aes-adiantum-plain64, 4 KB sectors) when
+ * the kernel's dm_target_crypt has it (the FlyNAS kernel, which also
+ * has kern.dm_crypt), else AES-XTS with 512-byte sectors (a stock
+ * kernel, e.g. the h2dev VM).
+ *
+ * Prints "mountpoint <path>", "cipher <name>" and "recovery <key>": the
+ * recovery key is shown to the admin once and never stored.
+ */
+static int do_cryptcreate(const char *label, const char *disklist)
+{
+    char disks[MAX_VOL_DISKS][32], devs[MAX_VOL_DISKS][MAXPATHLEN];
+    char maps[MAX_VOL_DISKS][32];
+    char mountpoint[256], special[MAXPATHLEN * 2], devlist[MAXPATHLEN * 2];
+    char conf[MAXPATHLEN * 3], *out;
+    char *argv[MAX_VOL_DISKS + 16];
+    static char pass[1100];
+    int count, i, a, rc, adiantum;
+    const size_t outsz = 16384;
+    ssize_t plen;
+
+    count = parse_disks(disklist, disks);
+    if (count < 4)
+        die("an encrypted volume is RAID6: it needs at least 4 disks");
+    if (crypt_conf_get("flcrypt_devices", conf, sizeof(conf)))
+        die("an encrypted volume already exists (one per box)");
+    for (i = 0; i < count; i++) {
+        if (disk_in_use(disks[i])) {
+            fprintf(stderr, "flynas-helper: disk %s is in use\n", disks[i]);
+            exit(1);
+        }
+    }
+    snprintf(mountpoint, sizeof(mountpoint), "%s/%s", DATA_ROOT, label);
+    if (fstab_has_mountpoint(mountpoint))
+        die("volume already exists");
+    struct statfs sfs;
+    if (statfs(mountpoint, &sfs) == 0 && strcmp(sfs.f_mntonname, mountpoint) == 0)
+        die("something is already mounted there");
+    if (access("/dev/mapper/h2c0", F_OK) == 0)
+        die("flcrypt mappings are already open");
+
+    /* the passphrase: one line, 16..1024 bytes */
+    mlock(pass, sizeof(pass));
+    plen = slurp_stdin(pass, sizeof(pass));
+    if (plen > 0 && pass[plen - 1] == '\n')
+        pass[--plen] = '\0';
+    if (plen < 16 || plen > 1024 || strchr(pass, '\n') || strchr(pass, '\r') ||
+        strlen(pass) != (size_t)plen) {
+        explicit_bzero(pass, sizeof(pass));
+        die("the passphrase must be one line of 16 to 1024 characters");
+    }
+    strlcat(pass, "\n", sizeof(pass));
+
+    out = malloc(outsz);
+    if (!out)
+        die("out of memory");
+
+    /* The kernel's ciphers: dm_target_crypt is a module */
+    if (kldfind("dm_target_crypt") < 0 && modfind("dm_target_crypt") < 0)
+        (void)kldload("dm_target_crypt");
+    size_t vl = sizeof(int);
+    int workers;
+    adiantum = sysctlbyname("kern.dm_crypt.workers", &workers, &vl, NULL, 0) == 0;
+
+    devlist[0] = '\0';
+    for (i = 0; i < count; i++) {
+        disk_stable_path(disks[i], devs[i], sizeof(devs[i]));
+        if (i)
+            strlcat(devlist, " ", sizeof(devlist));
+        strlcat(devlist, devs[i], sizeof(devlist));
+    }
+
+    openlog("flynas", LOG_PID, LOG_AUTH);
+
+    /* format: -f because the disks are known free (an old header from a
+     * removed array may still be there); -r adds the recovery key */
+    a = 0;
+    argv[a++] = "flcrypt"; argv[a++] = "format"; argv[a++] = "-f"; argv[a++] = "-r";
+    argv[a++] = "-L"; argv[a++] = (char *)label;
+    if (!adiantum) {
+        argv[a++] = "-c"; argv[a++] = "aes-xts-plain64";
+        argv[a++] = "-s"; argv[a++] = "512";
+    }
+    argv[a++] = "-P"; argv[a++] = "-";
+    for (i = 0; i < count; i++)
+        argv[a++] = devs[i];
+    argv[a] = NULL;
+    rc = run_input(FLCRYPT_CMD, argv, pass, out, outsz);
+    if (rc != 0) {
+        explicit_bzero(pass, sizeof(pass));
+        fprintf(stderr, "flynas-helper: flcrypt format failed: %s\n", out);
+        exit(1);
+    }
+    /* "Recovery key ...:\n\n    XXXX-...\n" */
+    char recovery[64] = "";
+    char *rk = strstr(out, "\nRecovery key");
+    if (rk && (rk = strstr(rk, "\n    ")) != NULL) {
+        rk += 5;
+        size_t rl = strcspn(rk, "\n");
+        if (rl < sizeof(recovery))
+            memcpy(recovery, rk, rl), recovery[rl] = '\0';
+    }
+    explicit_bzero(out, outsz);
+    if (recovery[0] == '\0') {
+        explicit_bzero(pass, sizeof(pass));
+        die("flcrypt format printed no recovery key");
+    }
+
+    /* open */
+    a = 0;
+    argv[a++] = "flcrypt"; argv[a++] = "open"; argv[a++] = "-P"; argv[a++] = "-";
+    for (i = 0; i < count; i++)
+        argv[a++] = devs[i];
+    argv[a] = NULL;
+    rc = run_input(FLCRYPT_CMD, argv, pass, out, outsz);
+    explicit_bzero(pass, sizeof(pass));
+    if (rc != 0) {
+        char *cl[] = { "flcrypt", "close", "-a", NULL };
+        run_input(FLCRYPT_CMD, cl, NULL, out + 8192, 8192);
+        fprintf(stderr, "flynas-helper: flcrypt open failed: %s\n", out);
+        exit(1);
+    }
+
+    /* newfs_hammer2 -R 6 -L label /dev/mapper/h2c0 ... */
+    a = 0;
+    argv[a++] = "newfs_hammer2"; argv[a++] = "-R"; argv[a++] = "6";
+    argv[a++] = "-L"; argv[a++] = (char *)label;
+    special[0] = '\0';
+    for (i = 0; i < count; i++) {
+        snprintf(maps[i], sizeof(maps[i]), "/dev/mapper/h2c%d", i);
+        argv[a++] = maps[i];
+        if (i)
+            strlcat(special, ":", sizeof(special));
+        strlcat(special, maps[i], sizeof(special));
+    }
+    argv[a] = NULL;
+    strlcat(special, "@", sizeof(special));
+    strlcat(special, label, sizeof(special));
+    rc = run_input(NEWFS_HAMMER2_CMD, argv, NULL, out, outsz);
+    if (rc == 0) {
+        mkdir(DATA_ROOT, 0755);
+        mkdir(mountpoint, 0755);
+        char *mnt[] = { "mount_hammer2", special, mountpoint, NULL };
+        rc = run_input(MOUNT_HAMMER2_CMD, mnt, NULL, out, outsz);
+    }
+    if (rc != 0) {
+        char *cl[] = { "flcrypt", "close", "-a", NULL };
+        char junk[256];
+        run_input(FLCRYPT_CMD, cl, NULL, junk, sizeof(junk));
+        fprintf(stderr, "flynas-helper: creating the file system failed: %s\n", out);
+        exit(1);
+    }
+
+    /* rc.d/flcrypt's config, atomically */
+    char tmppath[] = FLCRYPT_CONF ".flynas.tmp";
+    FILE *f;
+    mkdir("/etc/rc.conf.d", 0755);
+    f = fopen(tmppath, "w");
+    if (!f)
+        die("cannot write " FLCRYPT_CONF);
+    fprintf(f, "# written by flynas-helper cryptcreate: the encrypted volume %s\n"
+               "flcrypt_devices=\"%s\"\n"
+               "flcrypt_mount=\"%s %s\"\n", label, devlist, label, mountpoint);
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0 || fclose(f) != 0 ||
+        chmod(tmppath, 0644) != 0 || rename(tmppath, FLCRYPT_CONF) != 0)
+        die("cannot write " FLCRYPT_CONF);
+    fsync_dir("/etc/rc.conf.d");
+    rcconf_set("flcrypt_enable", "YES");
+
+    syslog(LOG_NOTICE, "encrypted volume %s created on %s (%s)", label, devlist,
+        adiantum ? "adiantum" : "aes-xts");
+    closelog();
+    printf("mountpoint %s\ncipher %s\nrecovery %s\n", mountpoint,
+        adiantum ? "xchacha12,aes-adiantum-plain64" : "aes-xts-plain64", recovery);
+    explicit_bzero(recovery, sizeof(recovery));
+    free(out);
+    return 0;
+}
+
+/* The encrypted volume's label (from flcrypt_mount), or 0 */
+static int crypt_label(char *label, size_t sz, char *mp, size_t mpsz)
+{
+    char v[512];
+    if (!crypt_conf_get("flcrypt_mount", v, sizeof(v)))
+        return 0;
+    const char *sp = strchr(v, ' ');
+    if (sp == NULL || (size_t)(sp - v) >= sz)
+        return 0;
+    snprintf(label, sz, "%.*s", (int)(sp - v), v);
+    snprintf(mp, mpsz, "%s", sp + 1);
+    return 1;
+}
+
+/* voldestroy of the encrypted volume: unmount, close the mappings and
+ * drop rc.d/flcrypt's config.  The headers stay (like an unencrypted
+ * volume's data); a later create formats over them. */
+static int cryptdestroy(const char *mountpoint)
+{
+    char junk[1024];
+    struct statfs sb;
+    char *um[] = { "umount", (char *)mountpoint, NULL };
+
+    if (statfs(mountpoint, &sb) == 0 && strcmp(sb.f_mntonname, mountpoint) == 0) {
+        run(UMOUNT_CMD, um);
+        if (statfs(mountpoint, &sb) == 0 &&
+            strcmp(sb.f_mntonname, mountpoint) == 0)
+            die("umount failed (volume busy?)");
+    }
+    char *cl[] = { "flcrypt", "close", "-a", NULL };
+    if (run_input(FLCRYPT_CMD, cl, NULL, junk, sizeof(junk)) != 0 &&
+        access("/dev/mapper/h2c0", F_OK) == 0) {
+        fprintf(stderr, "flynas-helper: flcrypt close failed: %s\n", junk);
+        exit(1);
+    }
+    if (unlink(FLCRYPT_CONF) != 0 && errno != ENOENT)
+        die("cannot remove " FLCRYPT_CONF);
+    fsync_dir("/etc/rc.conf.d");
+    rcconf_set("flcrypt_enable", NULL);
+    rcconf_set("flcrypt_devices", NULL);
+    rcconf_set("flcrypt_mount", NULL);
+    rmdir(mountpoint);
+    openlog("flynas", LOG_PID, LOG_AUTH);
+    syslog(LOG_NOTICE, "encrypted volume on %s removed", mountpoint);
+    closelog();
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     int rc;
@@ -2204,6 +2540,10 @@ int main(int argc, char *argv[])
             die("invalid volume label");
         rc = do_snaplist(argv[2]);
 
+    } else if (strcmp(cmd, "cryptcreate") == 0) {
+        if (argc != 4 || !valid_name(argv[2]))
+            die("usage: flynas-helper cryptcreate <label> <disk,...> (passphrase on stdin)");
+        rc = do_cryptcreate(argv[2], argv[3]);
     } else if (strcmp(cmd, "cryptstatus") == 0) {
         rc = do_cryptstatus();
     } else if (strcmp(cmd, "cryptunlock") == 0) {

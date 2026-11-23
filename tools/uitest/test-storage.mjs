@@ -2,6 +2,8 @@
 // delete, disk selection + volume create, scrub, auto-scrub toggle.
 // Volumes are one disk or RAID6 over 4+: a 2-disk pick is refused, and
 // the 4-disk volume must really be RAID6 (hammer2 raid status).
+// Then member state (degrade, re-add) and an encrypted volume on the
+// same disks (create with passphrase, recovery key, unlock, delete).
 import puppeteer from 'puppeteer-core';
 import { createHmac } from 'crypto';
 import { execSync } from 'child_process';
@@ -68,6 +70,14 @@ async function clickText(page, text, opts) {
 
 // Click the row element to the left of a text label (e.g. a disk's
 // checkbox cell): just click slightly left of the label.
+async function waitText(page, text, secs) {
+    for (let i = 0; i < secs * 2; i++) {
+        if (await findText(page, text)) return true;
+        await sleep(500);
+    }
+    return false;
+}
+
 async function clickRowOf(page, text) {
     const pos = await findText(page, text, { last: true });
     if (!pos) throw new Error(`row not found: ${text}`);
@@ -243,6 +253,97 @@ try {
     if (back.members.some(m => m.state !== 'ONLINE' || m.slot !== m.device))
         throw new Error(`after re-add: ${JSON.stringify(back.members)}`);
     console.log('Re-add: resilvered, 4 online: OK');
+
+    // Encrypted volume: delete pool, make the same disks an encrypted 'vault'
+    const twoClickDelete = async (name) => {
+        await clickText(page, 'Delete');
+        await sleep(500);
+        await clickText(page, 'Confirm?');
+        for (let i = 0; i < 15; i++) {
+            await sleep(1000);
+            r = await api(page, 'GET', '/api/volumes');
+            if (!(Array.isArray(r.data.volumes) && r.data.volumes.some(v => v.name === name))) return;
+        }
+        throw new Error(`${name} still present after delete`);
+    };
+    await twoClickDelete('pool');
+    await sleep(1000);
+    for (const d of ['vbd1', 'vbd2', 'vbd3', 'vbd4']) {
+        await clickRowOf(page, d);
+        await sleep(300);
+    }
+    if (await selectedCount(page) !== 4) throw new Error('expected 4 selected disks for vault');
+    await typeName('vault');
+    await sleep(300);
+    await clickText(page, 'Encrypt (RAID6, 4+ disks)');
+    if (!(await waitText(page, 'passphrase (16+ characters)', 5))) throw new Error('no passphrase field after Encrypt');
+    const PASS = 'correct horse battery staple';
+    const typeInto = async (label, text) => {
+        await sleep(500);
+        await clickText(page, label);
+        await sleep(200);
+        await page.keyboard.type(text, { delay: 20 });
+    };
+    await typeInto('passphrase (16+ characters)', PASS);
+    await typeInto('repeat passphrase', PASS + 'x');
+    await sleep(300);
+    if (await findText(page, PASS)) throw new Error('passphrase shown in clear');
+    if (!(await findText(page, '•'.repeat(PASS.length)))) throw new Error('passphrase not shown masked');
+    await clickText(page, 'Create');
+    if (!(await waitText(page, 'the passphrases do not match', 5))) throw new Error('mismatch not caught');
+    // fix the second one: Backspace in it
+    await sleep(500);
+    await clickText(page, '•'.repeat(PASS.length + 1));
+    await sleep(200);
+    await page.keyboard.press('Backspace');
+    await sleep(300);
+    await clickText(page, 'Create');
+    // format (1 s KDF per member and slot) + open + newfs + mount
+    if (!(await waitText(page, 'Recovery key', 90))) throw new Error('no recovery key card after encrypted create');
+    const rkey = await page.evaluate(() => {
+        for (const el of document.querySelectorAll('div.text')) {
+            const t = el.textContent.trim();
+            if (/^[A-Z2-7]{4}(-[A-Z2-7]{4}){7}$/.test(t)) return t;
+        }
+        return null;
+    });
+    if (!rkey) throw new Error('recovery key not shown');
+    await page.screenshot({ path: '/tmp/flynas-uitest/storage-4-recovery.png' });
+    r = await api(page, 'GET', '/api/volumes');
+    const vault = (r.data.volumes || []).find(v => v.name === 'vault');
+    if (!vault || vault.raid !== 'raid6' || vault.encrypted !== 1 || !vault.mounted)
+        throw new Error(`vault: ${JSON.stringify(vault)}`);
+    if (JSON.stringify(r.data).includes(rkey)) throw new Error('recovery key in the volume list');
+    r = await api(page, 'GET', '/api/storage/encryption');
+    if (r.data.state !== 'unlocked' || !r.data.mounted || r.data.members !== 4 || r.data.label !== 'vault')
+        throw new Error(`encryption after create: ${JSON.stringify(r.data)}`);
+    if (!(await findText(page, 'Encrypted storage'))) throw new Error('no Encrypted storage card');
+    if (await findText(page, 'Encrypt (RAID6, 4+ disks)')) throw new Error('Encrypt still offered with an array configured');
+    console.log(`create encrypted RAID6 volume via UI (mismatch caught, masked, recovery key shown once): OK`);
+
+    // The recovery key opens it, and the passphrase does
+    const sh = (cmd) => execSync(`${process.env.FLYNAS_SSH} sh`, { input: cmd + '\n' }).toString();
+    sh('service flcrypt onestop >/dev/null');
+    const rk = sh(`echo '${rkey}' | service flcrypt oneunlock >/dev/null; echo rc=$?`);
+    if (!/rc=0/.test(rk)) throw new Error(`recovery key unlock: ${rk}`);
+    sh('service flcrypt onestop >/dev/null');
+    const pk = sh(`echo '${PASS}' | service flcrypt oneunlock >/dev/null; echo rc=$?; mount | grep -c ' /data/vault '`);
+    if (!/rc=0\s+1/.test(pk)) throw new Error(`passphrase unlock: ${pk}`);
+    console.log('recovery key and passphrase both unlock it: OK');
+
+    await clickText(page, 'I have written it down');
+    await sleep(800);
+    if (await findText(page, rkey)) throw new Error('recovery key still shown after dismiss');
+    await twoClickDelete('vault');
+    const left = sh('c=0; [ -e /etc/rc.conf.d/flcrypt ] && c=1; echo conf=$c ' +
+        'maps=$(ls /dev/mapper | grep -c h2c) enable=$(grep -c flcrypt_enable /etc/rc.conf)').trim();
+    if (left !== 'conf=0 maps=0 enable=0') throw new Error(`after deleting vault: ${left}`);
+    r = await api(page, 'GET', '/api/disks');
+    for (const n of ['vbd1', 'vbd2', 'vbd3', 'vbd4']) {
+        const x = r.data.disks.find(y => y.name === n);
+        if (!x || x.volume) throw new Error(`${n} not free after deleting vault: ${JSON.stringify(x)}`);
+    }
+    console.log('delete encrypted volume: closed, config gone, disks free: OK');
 
     await page.screenshot({ path: '/tmp/flynas-uitest/storage-2.png' });
     console.log('ALL OK');
