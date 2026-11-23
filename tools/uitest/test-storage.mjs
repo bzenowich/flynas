@@ -1,7 +1,10 @@
 // FlyNAS Storage page UI test: verify volume display, two-click
 // delete, disk selection + volume create, scrub, auto-scrub toggle.
+// Volumes are one disk or RAID6 over 4+: a 2-disk pick is refused, and
+// the 4-disk volume must really be RAID6 (hammer2 raid status).
 import puppeteer from 'puppeteer-core';
 import { createHmac } from 'crypto';
+import { execSync } from 'child_process';
 
 const SECRET = process.env.TOTP_SECRET;
 const BASE = `https://localhost:${process.env.FLYNAS_PORT || 19443}`;
@@ -28,18 +31,34 @@ function totp(secret) {
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-async function findText(page, text, { prefix = false } = {}) {
-    return page.evaluate((t, pre) => {
+// last: the last match (a disk row, when a volume row shows the same name)
+async function findText(page, text, { prefix = false, last = false } = {}) {
+    return page.evaluate((t, pre, lst) => {
+        let hit = null;
         for (const el of document.querySelectorAll('div.text')) {
             const c = el.textContent.trim();
             if (pre ? c.startsWith(t) : c === t) {
                 const r = el.getBoundingClientRect();
-                return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+                hit = { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+                if (!lst) break;
             }
         }
-        return null;
-    }, text, prefix);
+        return hit;
+    }, text, prefix, last);
 }
+
+// fetch from inside the page, so the session cookie goes along
+async function api(page, method, url) {
+    return page.evaluate(async (m, u) => {
+        const r = await fetch(u, { method: m, credentials: 'same-origin' });
+        let data = null;
+        try { data = await r.json(); } catch (e) { }
+        return { status: r.status, data };
+    }, method, url);
+}
+
+const selectedCount = (page) => page.evaluate(() =>
+    [...document.querySelectorAll('div.text')].filter(e => e.textContent.trim() === '[x]').length);
 
 async function clickText(page, text, opts) {
     const pos = await findText(page, text, opts);
@@ -50,7 +69,7 @@ async function clickText(page, text, opts) {
 // Click the row element to the left of a text label (e.g. a disk's
 // checkbox cell): just click slightly left of the label.
 async function clickRowOf(page, text) {
-    const pos = await findText(page, text);
+    const pos = await findText(page, text, { last: true });
     if (!pos) throw new Error(`row not found: ${text}`);
     await page.mouse.click(pos.x, pos.y, { delay: 120 });
 }
@@ -87,7 +106,9 @@ try {
     for (const t of ['Volumes', 'Disks', 'tank']) {
         if (!(await findText(page, t))) throw new Error(`storage page missing: ${t}`);
     }
-    if (!(await findText(page, 'vbd1, vbd2'))) throw new Error('volume disk list missing');
+    let r = await api(page, 'GET', '/api/volumes');
+    const tank = (r.data.volumes || []).find(v => v.name === 'tank');
+    if (!tank || tank.disks.length !== 1) throw new Error(`tank: ${JSON.stringify(tank)}`);
     if (!(await findText(page, 'system'))) throw new Error('system disk tag missing');
     console.log('storage page renders volumes + disks: OK');
 
@@ -103,45 +124,81 @@ try {
         throw new Error('auto-scrub did not toggle');
     console.log('scrub + auto-scrub toggle: OK');
 
-    // Create a volume on vbd3 + vbd4: click their checkbox rows
+    const typeName = async (name) => {
+        const input = await findText(page, 'volume name');
+        if (!input) throw new Error('volume name field not found');
+        await page.mouse.click(input.x, input.y, { delay: 120 });
+        await sleep(200);
+        await page.keyboard.type(name);
+    };
+
+    // Two disks: no redundancy, refused before anything is formatted
+    await clickRowOf(page, 'vbd2');
+    await sleep(300);
     await clickRowOf(page, 'vbd3');
     await sleep(300);
-    await clickRowOf(page, 'vbd4');
-    await sleep(300);
-    const checked = await page.evaluate(() =>
-        [...document.querySelectorAll('div.text')].filter(e => e.textContent.trim() === '[x]').length);
-    if (checked !== 2) throw new Error(`expected 2 selected disks, got ${checked}`);
-    const input = await findText(page, 'volume name');
-    await page.mouse.click(input.x, input.y, { delay: 120 });
-    await sleep(200);
-    await page.keyboard.type('pool');
+    if (await selectedCount(page) !== 2) throw new Error('expected 2 selected disks');
+    await typeName('pair');
     await clickText(page, 'Create');
-    // newfs + mount can take anywhere from a few seconds to ~20s
-    let created = false;
-    for (let i = 0; i < 15 && !created; i++) {
-        await sleep(2000);
-        created = !!(await findText(page, 'vbd3, vbd4'));
-    }
-    if (!created) throw new Error('pool volume missing after create');
-    if (!(await findText(page, 'pool'))) throw new Error('pool volume name missing');
-    console.log('create volume via UI: OK');
+    await sleep(800);
+    if (!(await findText(page, 'RAID6 needs at least 4 disks (or use a single disk)')))
+        throw new Error('2-disk volume not refused');
+    r = await api(page, 'GET', '/api/volumes');
+    if ((r.data.volumes || []).some(v => v.name === 'pair')) throw new Error('pair was created');
+    console.log('2-disk volume refused: OK');
+    // unselect them again (the name is still typed)
+    await clickRowOf(page, 'vbd2');
+    await sleep(300);
+    await clickRowOf(page, 'vbd3');
+    await sleep(300);
 
-    // Two-click delete on tank
-    const del = await page.evaluate(() => {
-        // first Delete button belongs to first volume (tank)
-        const els = [...document.querySelectorAll('div.text')].filter(e => e.textContent.trim() === 'Delete');
-        if (!els.length) return null;
-        const r = els[0].getBoundingClientRect();
-        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-    });
+    // Two-click delete on tank (the only volume)
+    const del = await findText(page, 'Delete');
     if (!del) throw new Error('Delete button not found');
     await page.mouse.click(del.x, del.y, { delay: 120 });
     await sleep(500);
     if (!(await findText(page, 'Confirm?'))) throw new Error('delete did not arm');
     await clickText(page, 'Confirm?');
-    await sleep(2500);
-    if (await findText(page, 'vbd1, vbd2')) throw new Error('tank still present after delete');
+    let gone = false;
+    for (let i = 0; i < 10 && !gone; i++) {
+        await sleep(1000);
+        gone = !(await findText(page, 'tank'));
+    }
+    if (!gone) throw new Error('tank still present after delete');
     console.log('two-click volume delete: OK');
+
+    // Four disks: RAID6
+    for (const d of ['vbd1', 'vbd2', 'vbd3', 'vbd4']) {
+        await clickRowOf(page, d);
+        await sleep(300);
+    }
+    if (await selectedCount(page) !== 4) throw new Error(`expected 4 selected disks, got ${await selectedCount(page)}`);
+    // the refused attempt left 'pair' typed in: clear it
+    // (a focused field shows no 'volume name' placeholder: type straight in)
+    const input = await findText(page, 'pair') || await findText(page, 'volume name');
+    if (!input) throw new Error('volume name field not found');
+    await page.mouse.click(input.x, input.y, { delay: 120 });
+    await sleep(200);
+    for (let i = 0; i < 4; i++) await page.keyboard.press('Backspace');
+    await page.keyboard.type('pool');
+    await sleep(300);
+    await clickText(page, 'Create');
+    // newfs + mount can take anywhere from a few seconds to ~20s
+    let created = false;
+    for (let i = 0; i < 20 && !created; i++) {
+        await sleep(2000);
+        created = !!(await findText(page, 'RAID6: vbd1, vbd2, vbd3, vbd4'));
+    }
+    if (!created) throw new Error('pool missing after create (want "RAID6: vbd1, vbd2, vbd3, vbd4")');
+    if (!(await findText(page, 'pool'))) throw new Error('pool volume name missing');
+    r = await api(page, 'GET', '/api/volumes');
+    const pool = (r.data.volumes || []).find(v => v.name === 'pool');
+    if (!pool || pool.raid !== 'raid6' || !pool.mounted) throw new Error(`pool: ${JSON.stringify(pool)}`);
+    // on disk, not just in the DB
+    const st = execSync(`${process.env.FLYNAS_SSH} sh`,
+        { input: 'hammer2 -s /data/pool raid status 2>&1\n' }).toString();
+    if (!/ndisks:\s+4/.test(st)) throw new Error(`hammer2 raid status: ${st}`);
+    console.log('create 4-disk RAID6 volume via UI (hammer2 raid status: 4 disks): OK');
 
     await page.screenshot({ path: '/tmp/flynas-uitest/storage-2.png' });
     console.log('ALL OK');

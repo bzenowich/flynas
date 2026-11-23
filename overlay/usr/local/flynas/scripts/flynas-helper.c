@@ -538,12 +538,16 @@ static int do_volcreate(const char *label, const char *disklist)
 {
     char disks[MAX_VOL_DISKS][32];
     char mountpoint[256], special[MAXPATHLEN], dev[MAXPATHLEN];
-    char *newfs_args[MAX_VOL_DISKS + 5];
+    char *newfs_args[MAX_VOL_DISKS + 7];
     char devbufs[MAX_VOL_DISKS][64];
     int count, i, rc;
     FILE *f;
 
     count = parse_disks(disklist, disks);
+    /* One disk, or RAID6 over 4+: two or three would be a plain
+     * multi-disk volume, lost with any one of them */
+    if (count == 2 || count == 3)
+        die("RAID6 needs at least 4 disks (or use a single disk)");
     for (i = 0; i < count; i++) {
         if (disk_in_use(disks[i])) {
             fprintf(stderr, "flynas-helper: disk %s is in use\n", disks[i]);
@@ -555,9 +559,13 @@ static int do_volcreate(const char *label, const char *disklist)
     if (fstab_has_mountpoint(mountpoint))
         die("volume already exists");
 
-    /* newfs_hammer2 -L <label> /dev/d1 [/dev/d2 ...] */
+    /* newfs_hammer2 [-R 6] -L <label> /dev/d1 [/dev/d2 ...] */
     int a = 0;
     newfs_args[a++] = "newfs_hammer2";
+    if (count >= 4) {
+        newfs_args[a++] = "-R";
+        newfs_args[a++] = "6";
+    }
     newfs_args[a++] = "-L";
     newfs_args[a++] = (char *)label;
     for (i = 0; i < count; i++) {

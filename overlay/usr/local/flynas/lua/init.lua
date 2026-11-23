@@ -64,6 +64,8 @@ migrate_column("sessions", "state", "TEXT DEFAULT 'active'")
 
 -- VMs: which HAMMER2 volume holds the disk image (NULL = system dir)
 migrate_column("vms", "volume", "TEXT")
+-- Volumes: 'raid6' (4+ disks) or 'single' (one disk); NULL = older volume
+migrate_column("volumes", "raid", "TEXT")
 -- VMs: which app template this VM was installed from (NULL = manual)
 migrate_column("vms", "app_template", "TEXT")
 -- VMs: whether the app VM's cloud-init seed has been built (first Start).

@@ -61,7 +61,8 @@ CREATE TABLE IF NOT EXISTS volumes (
     mountpoint TEXT NOT NULL,
     root_device TEXT NOT NULL,
     scrub_enabled INTEGER DEFAULT 1,
-    created_at TEXT DEFAULT (datetime('now'))
+    created_at TEXT DEFAULT (datetime('now')),
+    raid TEXT                       -- 'raid6' | 'single' (NULL: made before it was recorded)
 );
 
 CREATE TABLE IF NOT EXISTS volume_disks (

@@ -170,7 +170,7 @@ function _M.list()
     end
 
     local vols = conn:query(
-        "SELECT id, name, mountpoint, root_device, scrub_enabled, created_at FROM volumes"
+        "SELECT id, name, mountpoint, root_device, scrub_enabled, created_at, raid FROM volumes"
     ) or {}
     for _, v in ipairs(vols) do
         volume_with_usage(conn, v)
@@ -189,7 +189,7 @@ function _M.get(vol_id)
     end
 
     local vol = conn:query_one(
-        "SELECT id, name, mountpoint, root_device, scrub_enabled, created_at " ..
+        "SELECT id, name, mountpoint, root_device, scrub_enabled, created_at, raid " ..
         "FROM volumes WHERE id = ?", vol_id
     )
     if not vol then
@@ -222,6 +222,18 @@ function _M.create(body)
             return
         end
     end
+    -- One disk, or RAID6 over four or more.  Two or three disks would be
+    -- a plain multi-disk volume, lost with any one of them.
+    local ndisks = #body.disks
+    if ndisks == 2 or ndisks == 3 then
+        json.response({ error = "RAID6 needs at least 4 disks (or use a single disk)" }, 400)
+        return
+    end
+    if ndisks > 8 then
+        json.response({ error = "at most 8 disks" }, 400)
+        return
+    end
+    local raid = ndisks >= 4 and "raid6" or "single"
 
     local conn, err = db.open(DB_PATH)
     if not conn then
@@ -252,9 +264,9 @@ function _M.create(body)
         ids[i] = disk_id(d)
     end
     local rows, db_err = conn:query(
-        "INSERT INTO volumes (name, mountpoint, root_device) VALUES (?, ?, ?) " ..
-        "RETURNING id, name, mountpoint, root_device, scrub_enabled, created_at",
-        body.name, mountpoint, ids[1]
+        "INSERT INTO volumes (name, mountpoint, root_device, raid) VALUES (?, ?, ?, ?) " ..
+        "RETURNING id, name, mountpoint, root_device, scrub_enabled, created_at, raid",
+        body.name, mountpoint, ids[1], raid
     )
     if not rows then
         conn:close()

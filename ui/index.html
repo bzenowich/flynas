@@ -796,7 +796,8 @@
             const usage = write(v.mounted
                 ? fmtBytes(v.used_kb * 1024) + ' / ' + fmtBytes(v.total_kb * 1024)
                 : '(not mounted)');
-            const disks = write((v.disks || []).map(memberName).join(', '));
+            const disks = write((v.raid === 'raid6' ? 'RAID6: ' : '') +
+                (v.disks || []).map(memberName).join(', '));
             instance.exports.AddStorVolume(v.id, name.off, name.len,
                 usage.off, usage.len, disks.off, disks.len,
                 v.used_pct || 0, v.scrub_enabled ? 1 : 0, v.mounted ? 1 : 0);
@@ -885,7 +886,11 @@
                 storageUnlock();
                 break;
             case PACT_VOL_CREATE:
-                if (storInput && storSelected.size > 0) {
+                if (storSelected.size === 2 || storSelected.size === 3) {
+                    // a 2-3 disk volume has no redundancy: refuse, as the API does
+                    storError = 'RAID6 needs at least 4 disks (or use a single disk)';
+                    syncStorage();
+                } else if (storInput && storSelected.size > 0) {
                     const name = storInput;
                     const disks = [...storSelected];
                     storInput = '';

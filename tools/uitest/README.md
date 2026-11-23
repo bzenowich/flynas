@@ -60,7 +60,8 @@ Preconditions (seed via API before running, clean up after):
 
 - test-accounts: user `testuser1` + group `testgrp` must exist; user
   `uitestuser` must not.
-- test-storage: volume `tank` on vbd1+vbd2 must exist; vbd3/vbd4 free.
+- test-storage: volume `tank` on vbd1 alone (single disk) must exist;
+  vbd2-vbd4 free. It ends with a RAID6 volume `pool` on vbd1-4.
   Remove all volumes afterwards — fstab entries pointing at harness
   scratch disks break the next boot when the harness regenerates them.
 - test-network: none (restores DHCP/UTC/NTP-disabled itself; never
