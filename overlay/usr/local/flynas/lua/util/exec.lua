@@ -132,6 +132,22 @@ function _M.vol_destroy(label)
     return run({ "voldestroy", label })
 end
 
+-- RAID6 volume: raw volstatus output (volume-list, raid status and
+-- "member <path> <attached>" lines), or nil
+function _M.vol_status(label)
+    local pipe = io.popen(HELPER .. " volstatus " .. label .. " 2>/dev/null", "r")
+    if not pipe then return nil end
+    local out = pipe:read("*a")
+    pipe:close()
+    return out ~= "" and out or nil
+end
+
+-- Resilver a failed member back in; slot is the device or "missing".
+-- Both are checked by the caller (/dev path or "missing").
+function _M.vol_readd(label, slot, dev)
+    return run({ "volreadd", label, slot, dev })
+end
+
 function _M.vol_scrub(label)
     return run({ "scrub", label })
 end

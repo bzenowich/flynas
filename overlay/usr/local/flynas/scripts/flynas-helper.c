@@ -696,6 +696,139 @@ static int do_snaplist(const char *label)
     return run(HAMMER2_CMD, args);
 }
 
+/* ---- RAID6 member state -------------------------------------- */
+
+#define RAID_LOG_DIR "/var/log/flynas"
+
+/* The member devices of a volume, from its fstab line
+ * (dev1:dev2:...@label): at most max of them, into members[] (each
+ * MAXPATHLEN).  Returns the count; 0 if the volume has no line. */
+static int fstab_members(const char *mountpoint, char members[][MAXPATHLEN],
+                         int max)
+{
+    FILE *f = fopen(FSTAB_PATH, "r");
+    char line[4096], spec[2048], mnt[256], type[32];
+    int n = 0;
+
+    if (!f)
+        return 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#')
+            continue;
+        if (sscanf(line, "%2047s %255s %31s", spec, mnt, type) != 3 ||
+            strcmp(mnt, mountpoint) != 0 || strcmp(type, "hammer2") != 0)
+            continue;
+        char *at = strrchr(spec, '@');
+        if (at)
+            *at = '\0';
+        char *save, *tok;
+        for (tok = strtok_r(spec, ":", &save); tok && n < max;
+             tok = strtok_r(NULL, ":", &save))
+            snprintf(members[n++], MAXPATHLEN, "%s", tok);
+        break;
+    }
+    fclose(f);
+    return n;
+}
+
+/* volstatus <label>: hammer2 volume-list (slot -> device, "(missing)"
+ * for a member left out of the mount), raid status (slot states,
+ * resilver progress), then one "member <path> <0|1>" line per fstab
+ * member saying whether its device is attached now.  Read-only. */
+static int do_volstatus(const char *label)
+{
+    char mountpoint[256];
+    char members[MAX_VOL_DISKS][MAXPATHLEN];
+    struct stat st;
+    int n;
+
+    volume_mountpoint(label, mountpoint, sizeof(mountpoint));
+    char *list[] = { "hammer2", "-s", mountpoint, "volume-list", NULL };
+    char *status[] = { "hammer2", "-s", mountpoint, "raid", "status", NULL };
+    fflush(stdout);
+    if (run(HAMMER2_CMD, list) != 0)
+        return 1;
+    if (run(HAMMER2_CMD, status) != 0)
+        return 1;
+    n = fstab_members(mountpoint, members, MAX_VOL_DISKS);
+    for (int i = 0; i < n; i++)
+        printf("member %s %d\n", members[i],
+               stat(members[i], &st) == 0 && S_ISCHR(st.st_mode));
+    return 0;
+}
+
+/* volreadd <label> <slot> <dev>: resilver a failed member back into
+ * its array.  Only a re-add: dev must be one of the volume's own fstab
+ * members, and slot either that same device (a disk that missed a
+ * degraded mount, now attached again) or "missing" (a slot the mount
+ * left out, whose disk is back).  Putting a new disk in is a separate
+ * job (fstab names the member).  The resilver runs detached, logging
+ * to /var/log/flynas/raid-<label>.log; this waits a few seconds so a
+ * refusal (or a small array's whole resilver) comes back to the caller
+ * with its output. */
+static int do_volreadd(const char *label, const char *slot, const char *dev)
+{
+    char mountpoint[256], log[MAXPATHLEN];
+    char members[MAX_VOL_DISKS][MAXPATHLEN];
+    const char *old;
+    struct stat st;
+    int n, i, fd, status;
+    pid_t pid;
+
+    volume_mountpoint(label, mountpoint, sizeof(mountpoint));
+    n = fstab_members(mountpoint, members, MAX_VOL_DISKS);
+    for (i = 0; i < n; i++)
+        if (strcmp(members[i], dev) == 0)
+            break;
+    if (i == n)
+        die("not a member of this volume");
+    if (strcmp(slot, "missing") == 0)
+        old = "(missing)";
+    else if (strcmp(slot, dev) == 0)
+        old = dev;
+    else
+        die("slot must be the device itself or \"missing\"");
+    if (stat(dev, &st) != 0 || !S_ISCHR(st.st_mode))
+        die("device not attached");
+
+    mkdir(RAID_LOG_DIR, 0750);
+    snprintf(log, sizeof(log), "%s/raid-%s.log", RAID_LOG_DIR, label);
+    fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0640);
+    if (fd < 0)
+        die("cannot open log");
+
+    pid = fork();
+    if (pid < 0)
+        die("fork failed");
+    if (pid == 0) {
+        setsid();
+        freopen("/dev/null", "r", stdin);
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        close(fd);
+        char *args[] = { "hammer2", "-s", mountpoint, "raid", "replace",
+                         (char *)old, (char *)dev, NULL };
+        execv(HAMMER2_CMD, args);
+        _exit(127);
+    }
+    close(fd);
+    syslog(LOG_NOTICE, "volreadd %s: %s -> %s", label, old, dev);
+    for (i = 0; i < 30; i++) {
+        if (waitpid(pid, &status, WNOHANG) == pid) {
+            FILE *f = fopen(log, "r");
+            char line[512];
+            while (f && fgets(line, sizeof(line), f))
+                fputs(line, stdout);
+            if (f)
+                fclose(f);
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        }
+        usleep(100000);
+    }
+    printf("resilver started\n");
+    return 0;
+}
+
 /* backupsync: detach scripts/backup-sync.sh as root. The job spec
  * is read by the script from RUN_DIR/backup-job.json; concurrency
  * is the script's problem (status-file lock). */
@@ -1874,6 +2007,20 @@ int main(int argc, char *argv[])
         if (!valid_name(argv[2]))
             die("invalid volume label");
         rc = do_volcreate(argv[2], argv[3]);
+
+    } else if (strcmp(cmd, "volstatus") == 0) {
+        if (argc != 3)
+            die("usage: flynas-helper volstatus <label>");
+        if (!valid_name(argv[2]))
+            die("invalid volume label");
+        rc = do_volstatus(argv[2]);
+
+    } else if (strcmp(cmd, "volreadd") == 0) {
+        if (argc != 5)
+            die("usage: flynas-helper volreadd <label> <slot|missing> <dev>");
+        if (!valid_name(argv[2]))
+            die("invalid volume label");
+        rc = do_volreadd(argv[2], argv[3], argv[4]);
 
     } else if (strcmp(cmd, "voldestroy") == 0) {
         if (argc != 3)

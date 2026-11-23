@@ -200,6 +200,50 @@ try {
     if (!/ndisks:\s+4/.test(st)) throw new Error(`hammer2 raid status: ${st}`);
     console.log('create 4-disk RAID6 volume via UI (hammer2 raid status: 4 disks): OK');
 
+    // Member state: all four online
+    for (const t of ['All 4 disks online', 'online']) {
+        if (!(await findText(page, t))) throw new Error(`member view missing: ${t}`);
+    }
+    if ((pool.members || []).length !== 4 || pool.members.some(m => m.state !== 'ONLINE'))
+        throw new Error(`pool members: ${JSON.stringify(pool.members)}`);
+    console.log('RAID6 member state: 4 online: OK');
+
+    // Degrade it: remount without vbd4, as a boot with vbd4 missing would
+    execSync(`${process.env.FLYNAS_SSH} sh`, { input:
+        'umount /data/pool && mount -t hammer2 /dev/vbd1:/dev/vbd2:/dev/vbd3@pool /data/pool\n' });
+    // auto-refresh is paused: leave the page and come back to reload it
+    await clickText(page, 'Accounts');
+    await sleep(1000);
+    await clickText(page, 'Storage');
+    let degraded = false;
+    for (let i = 0; i < 10 && !degraded; i++) {
+        await sleep(1000);
+        degraded = !!(await findText(page, 'Degraded: 1 of 4 disks failed (survives one more failure)'));
+    }
+    if (!degraded) throw new Error('degraded state not shown');
+    if (!(await findText(page, 'FAILED: attached, needs re-add'))) throw new Error('failed member not shown');
+    r = await api(page, 'GET', '/api/volumes');
+    const m4 = (r.data.volumes.find(v => v.name === 'pool').members || [])
+        .find(m => m.state === 'FAILED');
+    if (!m4 || m4.slot !== 'missing' || m4.device !== '/dev/vbd4' || !m4.readd)
+        throw new Error(`failed member: ${JSON.stringify(m4)}`);
+    await page.screenshot({ path: '/tmp/flynas-uitest/storage-3-degraded.png' });
+    console.log('remount without vbd4: degraded, vbd4 offered for re-add: OK');
+
+    // Re-add through the UI: a 4 GB scratch array resilvers in seconds
+    await clickText(page, 'Re-add');
+    let healed = false;
+    for (let i = 0; i < 30 && !healed; i++) {
+        await sleep(2000);
+        healed = !!(await findText(page, 'All 4 disks online'));
+    }
+    if (!healed) throw new Error('not back to 4 online after re-add');
+    r = await api(page, 'GET', '/api/volumes');
+    const back = r.data.volumes.find(v => v.name === 'pool');
+    if (back.members.some(m => m.state !== 'ONLINE' || m.slot !== m.device))
+        throw new Error(`after re-add: ${JSON.stringify(back.members)}`);
+    console.log('Re-add: resilvered, 4 online: OK');
+
     await page.screenshot({ path: '/tmp/flynas-uitest/storage-2.png' });
     console.log('ALL OK');
 } catch (err) {

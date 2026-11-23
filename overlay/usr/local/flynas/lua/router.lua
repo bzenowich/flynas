@@ -318,6 +318,7 @@ local pattern_routes = {
     { "POST",   "^users/(%d+)/email/verify$",    function(id) users_api.verify_email(tonumber(id), read_body()) end },
     { "GET",    "^volumes/(%d+)$",               function(id) storage_api.get(tonumber(id)) end },
     { "DELETE", "^volumes/(%d+)$",               function(id) storage_api.delete(tonumber(id)) end },
+    { "POST",   "^volumes/(%d+)/readd$",         function(id) storage_api.readd(tonumber(id), read_body()) end },
     { "POST",   "^volumes/(%d+)/scrub$",         function(id) storage_api.scrub(tonumber(id)) end },
     { "PUT",    "^volumes/(%d+)/scrub/schedule$", function(id) storage_api.scrub_schedule(tonumber(id), read_body()) end },
     { "DELETE", "^snapshots/(%d+)$",             function(id) backup_api.delete_snapshot(tonumber(id)) end },

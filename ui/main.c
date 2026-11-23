@@ -275,6 +275,7 @@ CLAY_WASM_EXPORT("TakeAction") int TakeAction(void) {
 #define PACT_FWD_DELETE      46
 #define PACT_VM_CONSOLE      47
 #define PACT_STOR_UNLOCK     51
+#define PACT_VOL_READD       52
 // Low 6 bits = action code, remaining bits = row id
 #define PACT_PACK(action, arg) ((action) | ((arg) << 6))
 
@@ -411,9 +412,21 @@ typedef struct {
     Clay_String name;
     Clay_String usage;     // "1.2 GB / 7.6 GB" or "(not mounted)"
     Clay_String disks;     // "vbd1, vbd2"
+    Clay_String health;    // RAID6: "all 4 disks online", "degraded: ...", ""
+    int healthLevel;       // 0 good, 1 working (resilver), 2 bad
     float pct;
     bool scrub, mounted;
 } StorVolRow;
+
+// One RAID6 member of a volume, in slot order
+typedef struct {
+    int vol;               // StorVolRow.id
+    Clay_String name;      // "da2 (S3PZNF0J900632P)"
+    Clay_String state;     // "online", "FAILED", "resilvering 40%"
+    int level;             // as healthLevel
+    bool readd;            // failed and attached: offer Re-add
+} StorMemberRow;
+#define MAX_STOR_MEMBERS 64
 
 typedef struct {
     Clay_String name;
@@ -424,6 +437,8 @@ typedef struct {
 
 static StorVolRow storVols[MAX_ROWS];
 static int storVolCount = 0;
+static StorMemberRow storMembers[MAX_STOR_MEMBERS];
+static int storMemberCount = 0;
 static StorDiskRow storDisks[MAX_ROWS];
 static int storDiskCount = 0;
 static Clay_String storInput;
@@ -432,6 +447,7 @@ static int storPendingDeleteVol = 0;
 
 CLAY_WASM_EXPORT("ClearStorVolumes") void ClearStorVolumes(void) {
     storVolCount = 0;
+    storMemberCount = 0;
     storPendingDeleteVol = 0;
 }
 
@@ -440,6 +456,7 @@ void AddStorVolume(int id,
                    uint32_t nameOff, uint32_t nameLen,
                    uint32_t usageOff, uint32_t usageLen,
                    uint32_t disksOff, uint32_t disksLen,
+                   uint32_t healthOff, uint32_t healthLen, int healthLevel,
                    float pct, bool scrub, bool mounted) {
     if (storVolCount >= MAX_ROWS) return;
     storVols[storVolCount++] = (StorVolRow) {
@@ -447,7 +464,24 @@ void AddStorVolume(int id,
         .name = poolString(nameOff, nameLen),
         .usage = poolString(usageOff, usageLen),
         .disks = poolString(disksOff, disksLen),
+        .health = poolString(healthOff, healthLen),
+        .healthLevel = healthLevel,
         .pct = pct, .scrub = scrub, .mounted = mounted,
+    };
+}
+
+// Members are added in order after their volume; the JS side numbers
+// them the same way, so a Re-add click carries the member's index.
+CLAY_WASM_EXPORT("AddStorMember")
+void AddStorMember(int vol, uint32_t nameOff, uint32_t nameLen,
+                   uint32_t stateOff, uint32_t stateLen,
+                   int level, bool readd) {
+    if (storMemberCount >= MAX_STOR_MEMBERS) return;
+    storMembers[storMemberCount++] = (StorMemberRow) {
+        .vol = vol,
+        .name = poolString(nameOff, nameLen),
+        .state = poolString(stateOff, stateLen),
+        .level = level, .readd = readd,
     };
 }
 
@@ -1519,6 +1553,40 @@ void StorVolumesCard(void) {
                 }
                 if (v->mounted) {
                     GaugeBar(v->pct);
+                }
+                if (v->health.length > 0) {
+                    Clay_Color hc = v->healthLevel == 2 ? COLOR_BAD
+                                  : v->healthLevel == 1 ? COLOR_WARN : COLOR_GOOD;
+                    CLAY_TEXT(v->health, CLAY_TEXT_CONFIG({
+                        .fontId = FONT_ID_BODY, .fontSize = 15, .textColor = hc }));
+                    CLAY(CLAY_IDI("StorVolMembers", v->id), { .layout = {
+                        .layoutDirection = CLAY_TOP_TO_BOTTOM,
+                        .sizing = { .width = CLAY_SIZING_GROW(0) },
+                        .padding = { 16, 0, 0, 0 },
+                        .childGap = 4,
+                    } }) {
+                        for (int j = 0; j < storMemberCount; j++) {
+                            StorMemberRow *m = &storMembers[j];
+                            if (m->vol != v->id) continue;
+                            Clay_Color mc = m->level == 2 ? COLOR_BAD
+                                          : m->level == 1 ? COLOR_WARN : COLOR_GOOD;
+                            CLAY(CLAY_IDI("StorMember", j), { .layout = {
+                                .sizing = { .width = CLAY_SIZING_GROW(0) },
+                                .childGap = 10,
+                                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                            } }) {
+                                CLAY_TEXT(m->name, CLAY_TEXT_CONFIG({
+                                    .fontId = FONT_ID_MONO, .fontSize = 14, .textColor = COLOR_TEXT }));
+                                CLAY_TEXT(m->state, CLAY_TEXT_CONFIG({
+                                    .fontId = FONT_ID_BODY, .fontSize = 14, .textColor = mc }));
+                                if (m->readd) {
+                                    SmallButton(CLAY_IDI("VolReadd", j), CLAY_STRING("Re-add"),
+                                        COLOR_ACCENT, HandlePageButton,
+                                        (void *)(intptr_t)PACT_PACK(PACT_VOL_READD, j));
+                                }
+                            }
+                        }
+                    }
                 }
                 CLAY(CLAY_IDI("StorVolBtns", v->id), { .layout = {
                     .sizing = { .width = CLAY_SIZING_GROW(0) },

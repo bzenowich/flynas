@@ -61,7 +61,11 @@ Preconditions (seed via API before running, clean up after):
 - test-accounts: user `testuser1` + group `testgrp` must exist; user
   `uitestuser` must not.
 - test-storage: volume `tank` on vbd1 alone (single disk) must exist;
-  vbd2-vbd4 free. It ends with a RAID6 volume `pool` on vbd1-4.
+  vbd2-vbd4 free. It ends with a RAID6 volume `pool` on vbd1-4, after
+  remounting it without vbd4 (degraded), checking the member view
+  (health line, `FAILED` member, Re-add button) and re-adding vbd4
+  through the UI. Needs the current hammer2 module on h2dev: the Oct 4
+  `/boot/kernel/hammer2.ko` panics in `volume-list` on a degraded mount.
   Remove all volumes afterwards — fstab entries pointing at harness
   scratch disks break the next boot when the harness regenerates them.
 - test-network: none (restores DHCP/UTC/NTP-disabled itself; never

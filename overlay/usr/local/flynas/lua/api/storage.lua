@@ -161,6 +161,70 @@ local function volume_with_usage(conn, vol)
     return vol
 end
 
+-- RAID6 state from the helper's volstatus: members (slot order) with
+-- the device in each slot, the kernel's state for it and its checksum
+-- counters, plus the resilver progress.  A slot the mount left out has
+-- no device ("(missing)"); it is matched with the fstab member that is
+-- not in any slot, when that is unambiguous, so the UI can name the
+-- disk and offer the re-add once it is attached again.
+local function parse_volstatus(out)
+    local slots, members, attached, fstab = {}, {}, {}, {}
+    for idx, path in out:gmatch("\nvolume(%d+)%s+(%S+)") do
+        slots[tonumber(idx)] = path
+    end
+    for path, a in out:gmatch("\nmember (%S+) (%d)") do
+        attached[path] = a == "1"
+        fstab[#fstab + 1] = path
+    end
+    local inslot = {}
+    for _, p in pairs(slots) do inslot[p] = true end
+    local unplaced = {}
+    for _, p in ipairs(fstab) do
+        if not inslot[p] then unplaced[#unplaced + 1] = p end
+    end
+    local nmissing = 0
+    for _, p in pairs(slots) do
+        if p == "(missing)" then nmissing = nmissing + 1 end
+    end
+    for idx, state, ce, he, un in out:gmatch(
+            "disk%[(%d+)%]:%s+(%u+)%s+cksum_err (%d+)%s+healed (%d+)%s+unrepairable (%d+)") do
+        local i = tonumber(idx)
+        local path = slots[i]
+        local m = { index = i, state = state, cksum_err = tonumber(ce),
+                    healed = tonumber(he), unrepairable = tonumber(un) }
+        if path == "(missing)" then
+            m.slot = "missing"
+            if nmissing == 1 and #unplaced == 1 then
+                m.device = unplaced[1]
+            end
+        else
+            m.slot = path
+            m.device = path
+        end
+        m.attached = m.device ~= nil and attached[m.device] == true
+        -- a failed member can be re-added once its disk is attached
+        m.readd = state == "FAILED" and m.attached
+        members[#members + 1] = m
+    end
+    if #members == 0 then return nil end
+    local running = tonumber(out:match("running:%s+(%d+)")) or 0
+    return members, {
+        running = running ~= 0,
+        disk = tonumber(out:match("disk_idx:%s+(%-?%d+)")),
+        progress = tonumber(out:match("progress:%s+(%d+)")) or 0,
+    }
+end
+
+local function volume_raid(vol)
+    if not vol.mounted or (vol.raid ~= "raid6" and #vol.disks < 4) then
+        return
+    end
+    local out = exec.vol_status(vol.name)
+    if out then
+        vol.members, vol.resilver = parse_volstatus("\n" .. out)
+    end
+end
+
 -- GET /api/volumes
 function _M.list()
     local conn, err = db.open(DB_PATH)
@@ -174,6 +238,7 @@ function _M.list()
     ) or {}
     for _, v in ipairs(vols) do
         volume_with_usage(conn, v)
+        volume_raid(v)
     end
     conn:close()
 
@@ -200,6 +265,7 @@ function _M.get(vol_id)
 
     volume_with_usage(conn, vol)
     conn:close()
+    volume_raid(vol)
 
     json.response(vol)
 end
@@ -350,6 +416,47 @@ function _M.scrub(vol_id)
         return
     end
 
+    json.response({ status = "ok" })
+end
+
+-- POST /api/volumes/:id/readd  { slot, device }
+-- Resilver a FAILED member back into its RAID6 array: slot is the
+-- member's device (it missed a degraded mount) or "missing" (the mount
+-- left the slot out); device must be one of the volume's own disks
+-- (the helper checks fstab, the kernel that the slot is failed).
+-- Returns once the resilver finished or, on a big array, started.
+function _M.readd(vol_id, body)
+    if type(body) ~= "table" or type(body.device) ~= "string" or
+       type(body.slot) ~= "string" then
+        json.response({ error = "slot and device required" }, 400)
+        return
+    end
+    local dev, slot = body.device, body.slot
+    local devpat = "^/dev/[%w%._/%-]+$"
+    if not dev:match(devpat) or dev:find("%.%.") or #dev > 128 or
+       (slot ~= "missing" and slot ~= dev) then
+        json.response({ error = "invalid slot or device" }, 400)
+        return
+    end
+    local conn = db.open(DB_PATH)
+    if not conn then
+        json.response({ error = "internal error" }, 500)
+        return
+    end
+    local vol = conn:query_one("SELECT name FROM volumes WHERE id = ?", vol_id)
+    conn:close()
+    if not vol then
+        json.response({ error = "volume not found" }, 404)
+        return
+    end
+    local ok, exec_err = exec.vol_readd(vol.name, slot, dev)
+    if not ok then
+        ngx.log(ngx.ERR, "volreadd failed: ", exec_err)
+        local msg = exec_err or "?"
+        msg = msg:gsub("^flynas%-helper: ", "")
+        json.response({ error = "re-add failed: " .. msg:match("^[^\n]*") }, 409)
+        return
+    end
     json.response({ status = "ok" })
 end
 
