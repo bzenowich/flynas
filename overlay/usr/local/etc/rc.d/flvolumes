@@ -1,0 +1,93 @@
+#!/bin/sh
+#
+# flvolumes — mount the FlyNAS data volumes at boot.
+#
+# The volumes are in /etc/fstab as "noauto" (flynas-helper volcreate
+# writes them so): mount -a at boot would abort startup if one failed,
+# and DragonFly has no failok, so a missing disk, or a USB disk slow to
+# attach, would leave the NAS in single-user mode, off the network.
+# This mounts them after the local file systems and only logs a failure.
+#
+# Volumes name their disks by /dev/serno path (they follow the disks
+# across renumbering).  Each member gets up to flvolumes_wait seconds to
+# appear; members still missing then are left out of the mount, which a
+# HAMMER2 RAID6 array survives (degraded) and anything else refuses.
+#
+# rc.conf:
+#   flvolumes_enable="YES"
+#   flvolumes_wait="30"      # seconds to wait for a volume's disks
+
+# PROVIDE: flvolumes
+# REQUIRE: FILESYSTEMS kld
+# BEFORE: flynas
+
+. /etc/rc.subr
+
+name="flvolumes"
+rcvar="flvolumes_enable"
+start_cmd="flvolumes_start"
+stop_cmd=":"
+
+# fstab lines for FlyNAS volumes: hammer2, under /data, noauto
+flvolumes_list()
+{
+    awk '$1 !~ /^#/ && $3 == "hammer2" && $2 ~ /^\/data\// &&
+         ("," $4 ",") ~ /,noauto,/ { print $1, $2 }' /etc/fstab
+}
+
+flvolumes_mount()
+{
+    spec=$1; mp=$2
+    if mount | grep -q " on ${mp} ("; then
+        return 0
+    fi
+    label=${spec##*@}
+    members=$(echo "${spec%@*}" | tr ':' ' ')
+    waited=0
+    while :; do
+        missing=""
+        for m in ${members}; do
+            [ -e "$m" ] || missing="${missing} ${m}"
+        done
+        [ -z "$missing" ] && break
+        [ "$waited" -ge "${flvolumes_wait}" ] && break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    use=$spec
+    if [ -n "$missing" ]; then
+        echo "flvolumes: ${mp}: not attached after ${waited} s:${missing}"
+        logger -t flvolumes "${mp}: not attached after ${waited} s:${missing}"
+        use=""
+        for m in ${members}; do
+            [ -e "$m" ] && use="${use:+${use}:}${m}"
+        done
+        if [ -z "$use" ]; then
+            logger -t flvolumes "${mp}: no disks present; not mounted"
+            return 1
+        fi
+        use="${use}@${label}"
+    fi
+    mkdir -p "$mp"
+    if mount -t hammer2 "$use" "$mp"; then
+        echo "flvolumes: ${mp} mounted${missing:+ (degraded)}"
+        return 0
+    fi
+    echo "flvolumes: ${mp}: mount failed"
+    logger -t flvolumes "${mp}: mount of ${use} failed"
+    return 1
+}
+
+flvolumes_start()
+{
+    flvolumes_list | while read -r spec mp; do
+        flvolumes_mount "$spec" "$mp"
+    done
+    # never fail the boot over a data volume
+    return 0
+}
+
+load_rc_config $name
+: ${flvolumes_enable:="NO"}
+: ${flvolumes_wait:="30"}
+run_rc_command "$1"

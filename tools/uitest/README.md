@@ -15,6 +15,8 @@ The tests reach the UI at `https://localhost:$FLYNAS_PORT` (default
 
 `run-unlock.sh` (encrypted-storage unlock, `test-unlock.mjs`) is stateful
 like the storage test: it formats the scratch disks vbd1-4 with flcrypt.
+It also checks that `/api/disks` lists the members as `FLC (encrypted)`
+(not free) while locked and unlocked, and never lists `mapper/` devices.
 
 `run-all.sh` is the way in. It sources `../../bin/_common.sh`, so the
 tunnel and every DB probe use the harness's SSH identity — host, port

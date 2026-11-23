@@ -783,12 +783,20 @@
             return r;
         };
         instance.exports.ClearStorVolumes();
+        // Volumes record disks by /dev/serno path; show today's name
+        const diskName = new Map();
+        for (const d of storDisks) {
+            diskName.set(d.device, d.name);
+            if (d.id) diskName.set(d.id, d.name);
+        }
+        const memberName = (p) => diskName.get(p) ||
+            p.replace('/dev/serno/', '').replace('/dev/', '') + ' (missing)';
         for (const v of storVolumes) {
             const name = write(v.name);
             const usage = write(v.mounted
                 ? fmtBytes(v.used_kb * 1024) + ' / ' + fmtBytes(v.total_kb * 1024)
                 : '(not mounted)');
-            const disks = write((v.disks || []).map(d => d.replace('/dev/', '')).join(', '));
+            const disks = write((v.disks || []).map(memberName).join(', '));
             instance.exports.AddStorVolume(v.id, name.off, name.len,
                 usage.off, usage.len, disks.off, disks.len,
                 v.used_pct || 0, v.scrub_enabled ? 1 : 0, v.mounted ? 1 : 0);

@@ -156,6 +156,7 @@ flcrypt_status()
     echo "mounted=${mounted}"
     echo "label=${label}"
     echo "mountpoint=${mp}"
+    echo "devices=${flcrypt_devices}"
     [ -n "${flcrypt_keyfile}" ] && echo "keyfile=1" || echo "keyfile=0"
     return 0
 }

@@ -20,6 +20,17 @@ local function capture(cmd)
     return output
 end
 
+local HELPER = "/usr/local/flynas/bin/flynas-helper"
+
+-- Stable path of a disk: /dev/serno/<serial> when the disk reports a
+-- serial, else /dev/<name>.  Volumes record their disks by it, so
+-- membership survives the disks being renumbered.
+local function disk_id(name)
+    local out = capture(HELPER .. " diskid " .. name)
+    local path = out and out:match("^(/dev/%S+)")
+    return path or ("/dev/" .. name)
+end
+
 local function valid_volname(s)
     return s and #s >= 1 and #s <= 16 and s:match("^[a-z_][a-z0-9_%-]*$")
 end
@@ -31,6 +42,17 @@ end
 -- GET /api/disks
 -- Like the dashboard disk list, but adds volume membership and
 -- whether the disk backs a system filesystem.
+
+-- flcrypt members ({ devices = {...}, label }) from the helper's
+-- cryptstatus: the config (rc.conf.d/flcrypt) may be root-only
+local function flcrypt_members()
+    local st = exec.crypt_status()
+    if not st or not st.devices or st.devices == "" then return nil end
+    local t = {}
+    for d in st.devices:gmatch("%S+") do t[#t + 1] = d end
+    return { devices = t, label = (st.label ~= "" and st.label) or "flcrypt" }
+end
+
 function _M.disks()
     local list = capture("/sbin/sysctl -n kern.disks")
     if not list then
@@ -53,13 +75,17 @@ function _M.disks()
     end
 
     local mounts = capture("/sbin/mount") or ""
+    local crypt = flcrypt_members()
 
     local disks = {}
     for name in list:gmatch("%S+") do
-        if not (name:match("^cd%d") or name:match("^vn%d") or name:match("^md%d")) then
+        -- mapper/*: dm devices (flcrypt members), not disks to offer
+        if not (name:match("^cd%d") or name:match("^vn%d") or name:match("^md%d") or
+                name:match("^mapper/")) then
             local disk = { name = name, device = "/dev/" .. name }
+            disk.id = disk_id(name)
 
-            local geom = capture("/usr/local/flynas/bin/flynas-helper diskinfo " .. name)
+            local geom = capture(HELPER .. " diskinfo " .. name)
             if geom then
                 local cyl, hd, sec = geom:match("(%d+)%s+cyl%s+(%d+)%s+hd%s+(%d+)%s+sec")
                 if cyl then
@@ -67,7 +93,7 @@ function _M.disks()
                 end
             end
 
-            local smart = capture("/usr/local/flynas/bin/flynas-helper smart " .. name)
+            local smart = capture(HELPER .. " smart " .. name)
             if smart then
                 disk.serial = smart:match("Serial Number:%s+(%S+)")
                 local health = smart:match("overall%-health self%-assessment test result:%s+(%S+)")
@@ -76,11 +102,27 @@ function _M.disks()
                 disk.smart_health = "unavailable"
             end
 
-            disk.volume = membership[disk.device]
+            -- Volumes made before serno paths recorded /dev/<name>
+            disk.volume = membership[disk.id] or membership[disk.device]
+            -- An flcrypt member (or a disk with one on a slice) is taken
+            -- even while locked, when nothing on it is mounted
+            if not disk.volume and crypt then
+                for _, p in ipairs(crypt.devices) do
+                    if p == disk.device or p == disk.id or
+                       p:match("^" .. disk.device:gsub("%p", "%%%0") .. "s%d+$") or
+                       p:match("^" .. disk.id:gsub("%p", "%%%0") .. "%.s%d+$") then
+                        disk.volume = crypt.label .. " (encrypted)"
+                        break
+                    end
+                end
+            end
             -- Mounted but not one of ours -> system disk (e.g. root).
-            -- Match /dev/<name> not followed by a digit (vbd1 vs vbd10).
+            -- Match /dev/<name> not followed by a digit (vbd1 vs vbd10),
+            -- and the serno path not followed by more of a serial.
             if not disk.volume and
-               mounts:match("/dev/" .. name .. "%f[%D]") then
+               (mounts:match("/dev/" .. name .. "%f[%D]") or
+                (disk.id ~= disk.device and
+                 mounts:match(disk.id:gsub("%p", "%%%0") .. "%f[^%w_%-]"))) then
                 disk.system = true
             end
 
@@ -205,10 +247,14 @@ function _M.create(body)
     end
 
     local mountpoint = "/data/" .. body.name
+    local ids = {}
+    for i, d in ipairs(body.disks) do
+        ids[i] = disk_id(d)
+    end
     local rows, db_err = conn:query(
         "INSERT INTO volumes (name, mountpoint, root_device) VALUES (?, ?, ?) " ..
         "RETURNING id, name, mountpoint, root_device, scrub_enabled, created_at",
-        body.name, mountpoint, "/dev/" .. body.disks[1]
+        body.name, mountpoint, ids[1]
     )
     if not rows then
         conn:close()
@@ -218,10 +264,10 @@ function _M.create(body)
     end
 
     local vol = rows[1]
-    for _, d in ipairs(body.disks) do
+    for _, id in ipairs(ids) do
         conn:query(
             "INSERT INTO volume_disks (volume_id, device) VALUES (?, ?)",
-            vol.id, "/dev/" .. d
+            vol.id, id
         )
     end
     volume_with_usage(conn, vol)

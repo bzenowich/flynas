@@ -200,6 +200,10 @@ step "Enabling FlyNAS service"
 if ! grep -q 'flynas_enable' /etc/rc.conf; then
     echo 'flynas_enable="YES"' >> /etc/rc.conf
 fi
+# data volumes are fstab "noauto"; rc.d/flvolumes mounts them at boot
+if ! grep -q 'flvolumes_enable' /etc/rc.conf; then
+    echo 'flvolumes_enable="YES"' >> /etc/rc.conf
+fi
 
 # --- Done ---
 

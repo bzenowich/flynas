@@ -118,6 +118,21 @@ try {
         throw new Error(`encryption status: ${r.status} ${JSON.stringify(r.data)}`);
     console.log('GET /api/storage/encryption: locked, 4 members: OK');
 
+    // Locked members are taken, not free (nothing on them is mounted)
+    const checkDisks = async (when) => {
+        const d = await api(page, 'GET', '/api/disks');
+        if (d.status !== 200) throw new Error(`/api/disks ${when}: ${d.status}`);
+        const names = d.data.disks.map(x => x.name);
+        if (names.some(n => n.startsWith('mapper/'))) throw new Error(`mapper device listed ${when}: ${names}`);
+        for (const n of ['vbd1', 'vbd2', 'vbd3', 'vbd4']) {
+            const x = d.data.disks.find(y => y.name === n);
+            if (!x || x.volume !== 'FLC (encrypted)')
+                throw new Error(`${n} ${when}: ${JSON.stringify(x)}`);
+        }
+    };
+    await checkDisks('while locked');
+    console.log('members show as "FLC (encrypted)", no mapper devices: OK');
+
     await clickText(page, 'Storage');
     if (!(await waitText(page, 'Encrypted storage', 20))) throw new Error('no Encrypted storage card');
     if (!(await findText(page, 'locked'))) throw new Error('card does not say locked');
@@ -160,6 +175,8 @@ try {
     r = await api(page, 'GET', '/api/storage/encryption');
     if (r.data.state !== 'unlocked' || !r.data.mounted) throw new Error(`after unlock: ${JSON.stringify(r.data)}`);
     console.log('right passphrase: unlocked and mounted: OK');
+    await checkDisks('after unlock');
+    console.log('after unlock: members still "FLC (encrypted)", no mapper devices: OK');
 
     // Already unlocked: another unlock is a no-op success
     r = await api(page, 'POST', '/api/storage/unlock', { passphrase: 'anything' });

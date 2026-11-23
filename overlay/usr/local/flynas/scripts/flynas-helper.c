@@ -25,6 +25,7 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <grp.h>
+#include <dirent.h>
 #include <syslog.h>
 
 #define MAX_NAME_LEN 32
@@ -114,6 +115,25 @@ static int valid_disk(const char *s)
         i++;
     }
     return 1;
+}
+
+/* A disk or one of its slices: da0, da0s1.  Volumes may live on a
+ * slice (a disk that also carries other slices, like the Pi's). */
+static int valid_vol_disk(const char *s)
+{
+    char base[17];
+    const char *sl;
+
+    if (valid_disk(s))
+        return 1;
+    if (!s || strlen(s) > 16 || !(sl = strrchr(s, 's')) || sl == s ||
+        !isdigit((unsigned char)sl[-1]) || !sl[1])
+        return 0;
+    for (const char *q = sl + 1; *q; q++)
+        if (!isdigit((unsigned char)*q))
+            return 0;
+    snprintf(base, sizeof(base), "%.*s", (int)(sl - s), s);
+    return valid_disk(base);
 }
 
 /* Validate comma-separated list of names */
@@ -277,21 +297,100 @@ static int do_sshkeys_remove(const char *username)
 
 /* ---- HAMMER2 volume management ------------------------------- */
 
-/* A disk is "in use" if any mounted filesystem or fstab entry
- * references /dev/<disk> (including slices and multi-volume
- * specials like /dev/vbd1:/dev/vbd2@DATA). */
-static int dev_referenced(const char *haystack, const char *disk)
+/* Stable path for a disk: its /dev/serno/<serial> alias, which
+ * follows the disk across renumbering (a replug, a reboot with the
+ * drives on other ports).  Falls back to /dev/<disk> when the disk
+ * reports no serial.  Returns 1 if a serno path was found. */
+static int disk_stable_path(const char *disk, char *out, size_t outlen)
 {
-    char dev[64];
-    const char *p = haystack;
+    char dev[64], path[MAXPATHLEN];
+    struct stat dst, st;
+    struct dirent *de;
+    DIR *d;
+    int found = 0;
 
     snprintf(dev, sizeof(dev), "/dev/%s", disk);
+    snprintf(out, outlen, "%s", dev);
+    if (stat(dev, &dst) != 0 || !S_ISCHR(dst.st_mode))
+        return 0;
+
+    d = opendir("/dev/serno");
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        snprintf(path, sizeof(path), "/dev/serno/%s", de->d_name);
+        /* Same rdev: the alias of this disk (or of this slice;
+         * every slice has its own rdev and its own serno alias) */
+        if (stat(path, &st) == 0 && S_ISCHR(st.st_mode) &&
+            st.st_rdev == dst.st_rdev) {
+            snprintf(out, outlen, "%s", path);
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+/* Does haystack name dev?  A device name ends where the next
+ * character could not continue it: vbd1 must not match vbd10, nor
+ * serno/AB match serno/ABC.
+ *   REF_DISK   /dev/<disk> or one of its slices (da0 matches da0s1)
+ *   REF_SERIAL /dev/serno/<serial> or one of its slices (<serial>.s1)
+ *   REF_EXACT  that path only, not its slices */
+#define REF_DISK	0
+#define REF_SERIAL	1
+#define REF_EXACT	2
+static int path_referenced(const char *haystack, const char *dev, int mode)
+{
+    const char *p = haystack;
+    size_t len = strlen(dev);
+
     while ((p = strstr(p, dev)) != NULL) {
-        char next = p[strlen(dev)];
-        /* vbd1 must not match vbd10 */
-        if (!isdigit((unsigned char)next))
+        unsigned char next = p[len];
+        int cont;
+
+        if (mode == REF_DISK)
+            cont = isdigit(next);
+        else if (mode == REF_SERIAL)
+            cont = isalnum(next) || next == '-' || next == '_';
+        else
+            cont = isalnum(next) || next == '-' || next == '_' || next == '.';
+        if (!cont)
             return 1;
-        p += strlen(dev);
+        p += len;
+    }
+    return 0;
+}
+
+/* A disk is "in use" if any mounted filesystem or fstab entry
+ * references /dev/<disk> or its /dev/serno alias (including slices
+ * and multi-volume specials like /dev/vbd1:/dev/vbd2@DATA).  For a
+ * slice (da0s1), the whole disk used as such counts too, but not its
+ * other slices. */
+static int dev_referenced(const char *haystack, const char *disk)
+{
+    char dev[64], serno[MAXPATHLEN], parent[32];
+    size_t plen;
+
+    snprintf(dev, sizeof(dev), "/dev/%s", disk);
+    if (path_referenced(haystack, dev, REF_DISK))
+        return 1;
+    if (disk_stable_path(disk, serno, sizeof(serno)) &&
+        path_referenced(haystack, serno, REF_SERIAL))
+        return 1;
+    if (!valid_disk(disk)) {
+        /* a slice: its disk is the name up to the last 's' */
+        plen = strrchr(disk, 's') - disk;
+        snprintf(parent, sizeof(parent), "%.*s", (int)plen, disk);
+        snprintf(dev, sizeof(dev), "/dev/%s", parent);
+        if (path_referenced(haystack, dev, REF_EXACT))
+            return 1;
+        if (disk_stable_path(parent, serno, sizeof(serno)) &&
+            path_referenced(haystack, serno, REF_EXACT))
+            return 1;
     }
     return 0;
 }
@@ -301,7 +400,7 @@ static int disk_in_use(const char *disk)
     struct statfs *mntbuf;
     int n, i;
     FILE *f;
-    char line[1024];
+    char line[2048];
 
     n = getmntinfo(&mntbuf, MNT_NOWAIT);
     for (i = 0; i < n; i++) {
@@ -313,6 +412,25 @@ static int disk_in_use(const char *disk)
     if (f) {
         while (fgets(line, sizeof(line), f)) {
             if (line[0] != '#' && dev_referenced(line, disk)) {
+                fclose(f);
+                return 1;
+            }
+        }
+        fclose(f);
+    }
+
+    /* flcrypt members are taken even while locked (nothing mounted) */
+    static const char *const rcs[] = { RCCONF_PATH, "/etc/rc.conf.d/flcrypt" };
+    for (i = 0; i < 2; i++) {
+        if ((f = fopen(rcs[i], "r")) == NULL)
+            continue;
+        while (fgets(line, sizeof(line), f)) {
+            const char *p = line;
+
+            while (*p == ' ' || *p == '\t')
+                p++;
+            if (strncmp(p, "flcrypt_devices=", 16) == 0 &&
+                dev_referenced(p + 16, disk)) {
                 fclose(f);
                 return 1;
             }
@@ -336,7 +454,7 @@ static int parse_disks(const char *arg, char disks[][32])
 
     tok = strtok_r(buf, ",", &saveptr);
     while (tok) {
-        if (!valid_disk(tok))
+        if (!valid_vol_disk(tok))
             die("invalid disk name");
         if (count >= MAX_VOL_DISKS)
             die("too many disks");
@@ -353,14 +471,14 @@ static int parse_disks(const char *arg, char disks[][32])
 static int fstab_has_mountpoint(const char *mountpoint)
 {
     FILE *f = fopen(FSTAB_PATH, "r");
-    char line[1024], dev[256], mnt[256];
+    char line[2048], dev[1024], mnt[256];
 
     if (!f)
         return 0;
     while (fgets(line, sizeof(line), f)) {
         if (line[0] == '#')
             continue;
-        if (sscanf(line, "%255s %255s", dev, mnt) == 2 &&
+        if (sscanf(line, "%1023s %255s", dev, mnt) == 2 &&
             strcmp(mnt, mountpoint) == 0) {
             fclose(f);
             return 1;
@@ -370,11 +488,22 @@ static int fstab_has_mountpoint(const char *mountpoint)
     return 0;
 }
 
+/* Make a rename in dir durable */
+static void fsync_dir(const char *dir)
+{
+    int fd = open(dir, O_RDONLY);
+
+    if (fd >= 0) {
+        fsync(fd);
+        close(fd);
+    }
+}
+
 /* Remove fstab lines whose mountpoint matches; atomic via rename */
 static void fstab_remove_mountpoint(const char *mountpoint)
 {
     FILE *in, *out;
-    char line[1024], dev[256], mnt[256];
+    char line[2048], dev[1024], mnt[256];
     char tmppath[] = FSTAB_PATH ".flynas.tmp";
 
     in = fopen(FSTAB_PATH, "r");
@@ -387,16 +516,20 @@ static void fstab_remove_mountpoint(const char *mountpoint)
     }
     while (fgets(line, sizeof(line), in)) {
         if (line[0] != '#' &&
-            sscanf(line, "%255s %255s", dev, mnt) == 2 &&
+            sscanf(line, "%1023s %255s", dev, mnt) == 2 &&
             strcmp(mnt, mountpoint) == 0)
             continue;
         fputs(line, out);
     }
     fclose(in);
-    if (fclose(out) != 0)
+    /* On disk before the rename, or a crash right after it can leave
+     * /etc/fstab naming blocks that were never written, and boot
+     * stops at the file system check */
+    if (fflush(out) != 0 || fsync(fileno(out)) != 0 || fclose(out) != 0)
         die("fstab write failed");
     if (chmod(tmppath, 0644) != 0 || rename(tmppath, FSTAB_PATH) != 0)
         die("fstab rename failed");
+    fsync_dir("/etc");
 }
 
 /* volcreate <label> <disk1,disk2,...>:
@@ -404,7 +537,7 @@ static void fstab_remove_mountpoint(const char *mountpoint)
 static int do_volcreate(const char *label, const char *disklist)
 {
     char disks[MAX_VOL_DISKS][32];
-    char mountpoint[256], special[768], dev[64];
+    char mountpoint[256], special[MAXPATHLEN], dev[MAXPATHLEN];
     char *newfs_args[MAX_VOL_DISKS + 5];
     char devbufs[MAX_VOL_DISKS][64];
     int count, i, rc;
@@ -436,10 +569,13 @@ static int do_volcreate(const char *label, const char *disklist)
     if (rc != 0)
         die("newfs_hammer2 failed");
 
-    /* special = /dev/d1[:/dev/d2...]@label */
+    /* special = /dev/serno/s1[:/dev/serno/s2...]@label, so that the
+     * fstab entry still finds the disks if they are renumbered */
     special[0] = '\0';
     for (i = 0; i < count; i++) {
-        snprintf(dev, sizeof(dev), "%s/dev/%s", i ? ":" : "", disks[i]);
+        if (i)
+            strlcat(special, ":", sizeof(special));
+        disk_stable_path(disks[i], dev, sizeof(dev));
         strlcat(special, dev, sizeof(special));
     }
     strlcat(special, "@", sizeof(special));
@@ -457,8 +593,13 @@ static int do_volcreate(const char *label, const char *disklist)
     f = fopen(FSTAB_PATH, "a");
     if (!f)
         die("cannot append to fstab");
-    fprintf(f, "%s\t%s\thammer2\trw\t0\t0\n", special, mountpoint);
-    fclose(f);
+    /* noauto: rc.d/flvolumes mounts it at boot.  A failed mount -a
+     * aborts startup (DragonFly has no failok), so one missing disk,
+     * or a USB disk late to attach, would leave the NAS in single-user
+     * mode, off the network. */
+    fprintf(f, "%s\t%s\thammer2\trw,noauto\t0\t0\n", special, mountpoint);
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0 || fclose(f) != 0)
+        die("fstab write failed");
 
     printf("%s\n", mountpoint);
     return 0;
@@ -633,10 +774,11 @@ static void rcconf_set(const char *key, const char *value)
     if (value)
         fprintf(out, "%s=\"%s\"\n", key, value);
     fclose(in);
-    if (fclose(out) != 0)
+    if (fflush(out) != 0 || fsync(fileno(out)) != 0 || fclose(out) != 0)
         die("rc.conf write failed");
     if (chmod(tmppath, 0644) != 0 || rename(tmppath, RCCONF_PATH) != 0)
         die("rc.conf rename failed");
+    fsync_dir("/etc");
 }
 
 static int run_service(const char *name, const char *action)
@@ -1706,6 +1848,17 @@ int main(int argc, char *argv[])
         snprintf(dev, sizeof(dev), "/dev/%s", argv[2]);
         char *args[] = { "fdisk", "-s", dev, NULL };
         rc = run(FDISK_CMD, args);
+
+    } else if (strcmp(cmd, "diskid") == 0) {
+        /* Read-only: the path volcreate puts in the mount spec */
+        if (argc != 3)
+            die("usage: flynas-helper diskid <disk>");
+        if (!valid_vol_disk(argv[2]))
+            die("invalid disk name");
+        char path[MAXPATHLEN];
+        disk_stable_path(argv[2], path, sizeof(path));
+        printf("%s\n", path);
+        rc = 0;
 
     } else if (strcmp(cmd, "volcreate") == 0) {
         if (argc != 4)
