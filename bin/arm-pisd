@@ -131,8 +131,13 @@ include rootmode.txt
 EOI
 printf 'initramfs root-md.img followkernel\n' > "$B/rootmode-md.txt"
 printf '# root on SD slice 2: no initramfs\n' > "$B/rootmode-sd.txt"
-printf 'vfs.root.mountfrom=ufs:md0\n' > "$B/cmdline-md.txt"
-printf 'vfs.root.mountfrom=ufs:%ss2\n' "$dev" > "$B/cmdline-sd.txt"
+# ata_identify=2: read the disk's own serial behind umass (USB 2) bridges
+# too, not just uas.  JMicron bridges give every unit one serial, so
+# without it a disk on a USB 2 link has no /dev/serno name and FlyNAS
+# volumes (named by serno) cannot find it.
+KARGS="kern.cam.da.ata_identify=2"
+printf 'vfs.root.mountfrom=ufs:md0 %s\n' "$KARGS" > "$B/cmdline-md.txt"
+printf 'vfs.root.mountfrom=ufs:%ss2 %s\n' "$dev" "$KARGS" > "$B/cmdline-sd.txt"
 cp "$B/rootmode-$rootmode.txt" "$B/rootmode.txt"
 cp "$B/cmdline-$rootmode.txt" "$B/cmdline.txt"
 cat > "$B/README.txt" <<EOI

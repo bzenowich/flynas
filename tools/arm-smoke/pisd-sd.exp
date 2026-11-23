@@ -21,7 +21,7 @@ expect KSUM @KSUM@
 send sha256 -q /boot/firmware/root-md.img | sed 's/^/MS''UM /'\r
 expect MSUM @MSUM@
 send cat /boot/firmware/cmdline.txt /boot/firmware/rootmode.txt | tr '\n' ' ' | sed 's/^/CM''D /'; echo\r
-expect CMD vfs.root.mountfrom=ufs:vbd0s2 # root on SD
+expect CMD vfs.root.mountfrom=ufs:vbd0s2 kern.cam.da.ata_identify=2 # root on SD
 send ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | cut -d' ' -f2 | sed 's/^/HO''STKEY /'\r
 expect HOSTKEY @HFP@
 send grep -c -e 'ifconfig_genet0="DHCP"' -e 'sshd_enable="YES"' /etc/rc.conf | sed 's/^/RC''CONF /'\r
