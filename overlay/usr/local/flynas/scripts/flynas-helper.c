@@ -696,6 +696,129 @@ static int do_snaplist(const char *label)
     return run(HAMMER2_CMD, args);
 }
 
+/* ---- fstab migration ------------------------------------------ */
+
+/* Is rc.d/flvolumes installed and enabled?  Only then may a volume's
+ * fstab line be noauto: nothing else mounts it at boot. */
+static int flvolumes_enabled(void)
+{
+    FILE *f;
+    char line[512];
+    int on = 0;
+
+    if (access("/usr/local/etc/rc.d/flvolumes", X_OK) != 0)
+        return 0;
+    f = fopen(RCCONF_PATH, "r");
+    if (!f)
+        return 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (strncmp(p, "flvolumes_enable=", 17) != 0)
+            continue;
+        p += 17;
+        if (*p == '"' || *p == '\'')
+            p++;
+        on = strncasecmp(p, "YES", 3) == 0;
+    }
+    fclose(f);
+    return on;
+}
+
+/* volmigrate: bring the fstab lines of volumes made before volumes
+ * were named by serial up to date: each /dev/<disk> member becomes its
+ * /dev/serno alias (when the disk has a serial), and the line becomes
+ * noauto when rc.d/flvolumes is there to mount it (a failed mount -a
+ * stops the boot in single-user mode).  Only hammer2 lines under
+ * /data/ are touched.  Prints "migrated <mountpoint> <old> <new>" for
+ * each line changed (old and new are the member lists, ':'-joined, in
+ * the same order), nothing when there is nothing to do. */
+static int do_volmigrate(void)
+{
+    FILE *in, *out;
+    char line[4096], spec[2048], mnt[256], type[32], opts[512], rest[512];
+    char newspec[4096], newopts[600], label[256], stable[MAXPATHLEN];
+    char changed[16][MAXPATHLEN * 2 + 300];
+    char tmppath[] = FSTAB_PATH ".flynas.tmp";
+    int nchanged = 0, noauto_ok = flvolumes_enabled();
+
+    in = fopen(FSTAB_PATH, "r");
+    if (!in)
+        die("cannot read fstab");
+    out = fopen(tmppath, "w");
+    if (!out) {
+        fclose(in);
+        die("cannot write fstab temp file");
+    }
+    while (fgets(line, sizeof(line), in)) {
+        int n;
+        rest[0] = '\0';
+        if (line[0] == '#' ||
+            (n = sscanf(line, "%2047s %255s %31s %511s %511[^\n]",
+                        spec, mnt, type, opts, rest)) < 4 ||
+            strcmp(type, "hammer2") != 0 ||
+            strncmp(mnt, DATA_ROOT "/", strlen(DATA_ROOT) + 1) != 0 ||
+            strchr(spec, '@') == NULL) {
+            fputs(line, out);
+            continue;
+        }
+        char *at = strrchr(spec, '@');
+        snprintf(label, sizeof(label), "%s", at + 1);
+        *at = '\0';
+
+        /* members */
+        char members[2048], *save, *tok;
+        snprintf(members, sizeof(members), "%s", spec);
+        newspec[0] = '\0';
+        for (tok = strtok_r(members, ":", &save); tok;
+             tok = strtok_r(NULL, ":", &save)) {
+            const char *use = tok;
+            if (strncmp(tok, "/dev/", 5) == 0 &&
+                strncmp(tok, "/dev/serno/", 11) != 0 &&
+                valid_vol_disk(tok + 5) &&
+                disk_stable_path(tok + 5, stable, sizeof(stable)))
+                use = stable;
+            if (newspec[0])
+                strlcat(newspec, ":", sizeof(newspec));
+            strlcat(newspec, use, sizeof(newspec));
+        }
+
+        /* options */
+        snprintf(newopts, sizeof(newopts), "%s", opts);
+        char probe[600];
+        snprintf(probe, sizeof(probe), ",%s,", opts);
+        if (noauto_ok && strstr(probe, ",noauto,") == NULL)
+            strlcat(newopts, ",noauto", sizeof(newopts));
+
+        if (strcmp(newspec, spec) == 0 && strcmp(newopts, opts) == 0) {
+            fputs(line, out);
+            continue;
+        }
+        fprintf(out, "%s@%s\t%s\thammer2\t%s\t%s\n", newspec, label, mnt,
+                newopts, rest[0] ? rest : "0\t0");
+        if (nchanged < 16)
+            snprintf(changed[nchanged++], sizeof(changed[0]),
+                     "migrated %s %s %s", mnt, spec, newspec);
+    }
+    fclose(in);
+    if (nchanged == 0) {
+        fclose(out);
+        unlink(tmppath);
+        return 0;
+    }
+    if (fflush(out) != 0 || fsync(fileno(out)) != 0 || fclose(out) != 0)
+        die("fstab write failed");
+    if (chmod(tmppath, 0644) != 0 || rename(tmppath, FSTAB_PATH) != 0)
+        die("fstab rename failed");
+    fsync_dir("/etc");
+    for (int i = 0; i < nchanged; i++) {
+        printf("%s\n", changed[i]);
+        syslog(LOG_NOTICE, "volmigrate: %s", changed[i]);
+    }
+    return 0;
+}
+
 /* ---- RAID6 member state -------------------------------------- */
 
 #define RAID_LOG_DIR "/var/log/flynas"
@@ -2007,6 +2130,11 @@ int main(int argc, char *argv[])
         if (!valid_name(argv[2]))
             die("invalid volume label");
         rc = do_volcreate(argv[2], argv[3]);
+
+    } else if (strcmp(cmd, "volmigrate") == 0) {
+        if (argc != 2)
+            die("usage: flynas-helper volmigrate");
+        rc = do_volmigrate();
 
     } else if (strcmp(cmd, "volstatus") == 0) {
         if (argc != 3)

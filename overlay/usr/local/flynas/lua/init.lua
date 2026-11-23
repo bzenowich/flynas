@@ -297,6 +297,57 @@ if users_with_keys then
     end
 end
 
+-- Volumes made before volumes were named by serial: their fstab lines
+-- name /dev/<disk> (wrong after the disks are renumbered) and lack
+-- noauto (one missing disk stops the boot in single-user mode).  The
+-- helper rewrites them (volmigrate); the DB follows, member by member.
+-- Only when some /data hammer2 line could need it, so a normal start
+-- does not shell out.
+do
+    local need = false
+    local f = io.open("/etc/fstab", "r")
+    if f then
+        for line in f:lines() do
+            local spec, mp, typ, opts = line:match("^(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
+            if spec and typ == "hammer2" and mp:match("^/data/") then
+                if not ("," .. opts .. ","):find(",noauto,", 1, true) then
+                    need = true
+                end
+                -- a member not by serial (a disk without one stays so,
+                -- and costs a helper run per start)
+                for m in (spec:match("^(.*)@") or ""):gmatch("[^:]+") do
+                    if m:sub(1, 11) ~= "/dev/serno/" then need = true end
+                end
+            end
+        end
+        f:close()
+    end
+    if need then
+        local pipe = io.popen("/usr/local/flynas/bin/flynas-helper volmigrate 2>&1")
+        local out = pipe and pipe:read("*a") or ""
+        if pipe then pipe:close() end
+        for mp, old, new in out:gmatch("migrated (%S+) (%S+) (%S+)") do
+            local vol = conn:query_one("SELECT id FROM volumes WHERE mountpoint = ?", mp)
+            local olds, news = {}, {}
+            for d in old:gmatch("[^:]+") do olds[#olds + 1] = d end
+            for d in new:gmatch("[^:]+") do news[#news + 1] = d end
+            if vol and #olds == #news then
+                for i = 1, #olds do
+                    if olds[i] ~= news[i] then
+                        conn:query("UPDATE volume_disks SET device = ? WHERE volume_id = ? AND device = ?",
+                            news[i], vol.id, olds[i])
+                    end
+                end
+                conn:query("UPDATE volumes SET root_device = ? WHERE id = ?", news[1], vol.id)
+            end
+            ngx.log(ngx.WARN, "volume fstab migrated: ", mp, " ", old, " -> ", new)
+        end
+        if out ~= "" and not out:find("^migrated") then
+            ngx.log(ngx.ERR, "volmigrate: ", out)
+        end
+    end
+end
+
 conn:close()
 
 -- Store connection for use by workers
