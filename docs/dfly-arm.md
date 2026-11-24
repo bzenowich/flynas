@@ -2383,13 +2383,52 @@ Still to do:
   (needs TF-A firmware), plus the BHB loop for the A72.
 - Lazy FPU switching, superpage promotion, and relaxing atomics from
   sequentially consistent to acquire/release where proven safe.
-- Raise the PCIe DMA window toward 3 GB once we understand the 960 MB
+- ~~Raise the PCIe DMA window toward 3 GB once we understand the 960 MB
   corruption that FreeBSD reported. Bounce copying is the throughput ceiling
-  for USB disks on 4 GB and 8 GB boards.
+  for USB disks on 4 GB and 8 GB boards.~~ Done: 3 GB in October (Progress
+  6e), and all of RAM in Progress 9a.
 - ~~An `ddb` aarch64 disassembler~~ (done 2026-10-05) and ~~`minidump`
   support~~ (done 2026-10-05), plus `kgdb`.
 - Upstreaming: offer the MI cleanups and then the port to DragonFly (and
   claim the bounty).
+
+**Progress 9a (2026-11-23): all 8 GB, no PCIe bounces** (fork
+`e549807279`, kernel #67).
+- The Pi ran with `hw.physmem=2g` since October, to keep every buffer
+  below the 3 GB PCIe DMA limit. That cap is now gone from `cmdline.txt`
+  (the old line is `cmdline-2g.txt` on the FAT). The kernel sees 7781 MB.
+- The 3 GB limit came from where the inbound window sat. It mapped RAM at
+  PCI address 0, so any address from the outbound window up (PCI
+  `0xc0000000`) belonged to the bus. The firmware DT says the same
+  (`dma-ranges` of 3 GB).
+- `pci_brcmstb` now puts the inbound window (RC BAR2, 8 GB) at PCI
+  `0x4_0000_0000`. Children get a busdma window tag with that offset (the
+  first hardware use of a non-zero bus offset). The VL805 does 64-bit
+  DMA, so it reaches all of RAM.
+- `hw.bcm_pcib.inbound_base=0` restores the old window, and with it
+  `hw.bcm_pcib.dma_limit`.
+- The SD card's bus (`emmc2bus`, C0 silicon) still stops at
+  `0xfbffffff`, so its rare transfers above 4 GB bounce.
+- Integrity (`dmatest.sh`): 1 GB of random data from a tmpfs written raw
+  to all four disks' `s1` slices at once, then read back at 1M and 64K,
+  and checksummed. It matched at 8 GB with bouncing (3 passes; 1.1 M
+  pages bounced, so the buffers really sat above 3 GB) and with the high
+  window (5 passes over two boots). Only cache-line edge bounces remain,
+  about two small pieces per transfer.
+- Throughput, raw 1M, 4 GB per disk, MB/s:
+
+| | window at 0, 8 GB (bounces) | window at 16 GB, 8 GB |
+|---|---|---|
+| read, 1 disk | 228 | 256 |
+| read, 4 disks | 349 | 364 |
+| write, 1 disk | 91 | 91 |
+| write, 4 disks | 205 | 207 |
+
+  Writes are drive-bound (the BX500s). The four-disk reads hit the
+  VL805/USB 3 limit.
+- Not tested: whether the old window really corrupts above 3 GB without
+  bouncing. That would mean pointing xHCI rings into the outbound window
+  at boot, with a likely boot loop.
 
 ### Effort summary
 
