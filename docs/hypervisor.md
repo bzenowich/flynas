@@ -404,7 +404,10 @@ work. P2 and P1 carry most of the risk.
   - Pi: `boot_el: 2 2 2 2`, GICH/GICV with 4 LRs.
   - Timing: sleeplat ppoll 1.005 ms, wakelat 8.6 µs.
   - FlyNAS health 200.
-  - RAID6 suite: see below.
+  - RAID6 suite on the Pi: 643/0 full plus 55/0 O+R, matching the #63
+    baseline.
+  - Promoted to `kernel8-good.img` 2026-11-24. The old #63 is kept as
+    `kernel8-good-63.img`.
 
 ### P1 EL2 runtime (fork `6c487d3632`, 2026-11-24)
 - **Files.** `sys/dev/virtual/nvmm/aarch64/`:
@@ -446,4 +449,17 @@ work. P2 and P1 carry most of the risk.
     per CPU), 20 cycles PASS, kldunload, kldload, test PASS, unload.
   - EL1 boot: MOD_LOAD returns ENOTSUP, test sysctl returns ENXIO.
   - TCG timings are meaningless (~0.1 ms per exit).
-- **Pi:** pending (after the P0 RAID6 suite).
+- **Pi (4 × A72 at 1.2 GHz, P0 kernel).** First load worked; nothing
+  showed on the serial console.
+  - 10⁶ HVC round trips per CPU: **2.05–2.08 µs per exit**, with about
+    300 IRQ exits per CPU along the way.
+  - 1000 uninstall/install cycles PASS (0.18 s in all). Unload, reload,
+    test (10⁵) PASS, unload. FlyNAS health 200 afterwards.
+  - The per-entry `TLBI VMALLS12E1` costs 0.37 µs. A throwaway build
+    without it ran at **1.69 µs per exit**. So the < 2 µs target needs
+    VMID tracking: flush only when a VMID is reused, or when a vCPU
+    moves to a CPU where its VMID has stale entries. That is P2 work.
+  - Still on the table: the 24 EL1 system registers saved and restored
+    each way. Most guest exits only need ESR, FAR and HPFAR, so lazy
+    sysreg switching (as KVM does) is an option if exits turn out to
+    dominate.
