@@ -26,7 +26,10 @@ write_files:
       rc-service cgroups start
       rc-update add docker boot
       rc-service docker start
-      i=0; while [ $i -lt 30 ]; do docker info >/dev/null 2>&1 && break; i=$((i+1)); sleep 2; done
+      # Generous waits: on the Pi the guest is emulated (TCG), and dockerd
+      # takes minutes to come up, not seconds. Under NVMM this exits at once.
+      i=0; while [ $i -lt 300 ]; do timeout 20 docker info >/dev/null 2>&1 && break; i=$((i+1)); sleep 2; done
+      log "docker daemon: $( [ $i -lt 300 ] && echo up after $((i*2))s || echo NOT up after 600s)"
 
       log "starting forgejo container"
       # ROOT_URL is the browser-facing base (external host + port-forward) so
@@ -41,7 +44,7 @@ write_files:
         codeberg.org/forgejo/forgejo:11
 
       log "waiting for forgejo http"
-      i=0; while [ $i -lt 60 ]; do wget -qO- http://127.0.0.1:{{APP_PORT}}/ >/dev/null 2>&1 && break; i=$((i+1)); sleep 2; done
+      i=0; while [ $i -lt 450 ]; do wget -qO- http://127.0.0.1:{{APP_PORT}}/ >/dev/null 2>&1 && break; i=$((i+1)); sleep 2; done
 
       log "registering FlyNAS OIDC login source"
       # The add-oauth CLI opens the same SQLite DB as the running server and can
