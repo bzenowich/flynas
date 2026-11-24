@@ -29,12 +29,22 @@ write_files:
       log "starting cgroups + docker"
       rc-update add cgroups boot
       rc-service cgroups start
-      rc-update add docker boot
+      # docker goes in the default runlevel: its init script needs `net`,
+      # and from the boot runlevel OpenRC refuses ("cannot start docker as
+      # networking would not start"), so the app never came back after a
+      # VM restart.
+      rc-update add docker default
       rc-service docker start
       # Generous waits: on the Pi the guest is emulated (TCG), and dockerd
       # takes minutes to come up, not seconds. Under NVMM this exits at once.
-      i=0; while [ $i -lt 300 ]; do timeout 20 docker info >/dev/null 2>&1 && break; i=$((i+1)); sleep 2; done
-      log "docker daemon: $( [ $i -lt 300 ] && echo up after $((i*2))s || echo NOT up after 600s)"
+      # Deadline-based, not a try count: on a 1-vCPU TCG guest a single
+      # `docker info` (a Go binary) can take tens of seconds just to start.
+      t0=$(date +%s); up=no
+      while [ $(( $(date +%s) - t0 )) -lt 1200 ]; do
+        timeout 90 docker info >/dev/null 2>&1 && { up=yes; break; }
+        sleep 2
+      done
+      log "docker daemon: $( [ $up = yes ] && echo up || echo NOT up) after $(( $(date +%s) - t0 ))s"
 
       # DOMAIN is the browser-facing base with no trailing slash. VaultWarden
       # builds its own SSO callback as $DOMAIN/identity/connect/oidc-signin,

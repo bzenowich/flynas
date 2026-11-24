@@ -7,7 +7,9 @@
 // Then it checks Stop (port goes dead), Start again (200 again), and Delete,
 // unless KEEP=1. Prints the timings from the Install click.
 //   APP=Forgejo  APP_VM=forgepi  APP_WAIT_MIN=120  KEEP=0  NAT_OFF=1  RESUME=0
-// CLEANUP=1 only stops and deletes $APP_VM through the API, then exits.
+//   APP_CPUS (expected vCPUs; default 4 on an emulated/TCG host, else the template's)
+// CLEANUP=1 only stops and deletes $APP_VM through the API, then exits
+// (CLEANUP_STOP_ONLY=1: stop it and keep it).
 // Screenshots go to $SHOTS (default /tmp/flynas-uitest).
 import puppeteer from 'puppeteer-core';
 import { createHmac } from 'crypto';
@@ -172,6 +174,7 @@ try {
         const v = await vmRow(page);
         if (v) {
             if (v.status !== 'stopped') log(`stop: ${(await api(page, `/api/vms/${v.id}/stop`, 'POST')).status}`);
+            if (process.env.CLEANUP_STOP_ONLY === '1') { await browser.close(); process.exit(0); }
             log(`delete: ${(await api(page, `/api/vms/${v.id}`, 'DELETE')).status}`);
         }
         if (await vmRow(page)) throw new Error(`${VM} still present`);
@@ -190,6 +193,12 @@ try {
         throw new Error(`VM host not available: ${JSON.stringify(r.data && r.data.host)}`);
     log(`VM host: ${JSON.stringify(r.data.host)}`);
     const names = r.data.apps.map(a => a.name).sort((a, b) => a.localeCompare(b));
+    // Under TCG FlyNAS gives app VMs 4 vCPUs (util/vmhost.lua app_cpus);
+    // the catalog reports it and install must use it. APP_CPUS overrides.
+    const tplApp = r.data.apps.find(a => a.name === APP);
+    const wantCpus = Number(process.env.APP_CPUS || (r.data.host.emulated ? 4 : (tplApp && tplApp.default_cpus)));
+    if (tplApp && tplApp.default_cpus !== wantCpus)
+        throw new Error(`catalog says ${APP} default_cpus=${tplApp.default_cpus}, expected ${wantCpus}`);
     const idx = names.indexOf(APP);
     if (idx < 0) throw new Error(`catalog has no ${APP}`);
     let vm = await vmRow(page), appUrl;
@@ -226,6 +235,7 @@ try {
     await page.screenshot({ path: `${SHOTS}/pi-app-installed.png` });
     vm = await vmRow(page);
     if (!vm) throw new Error('installed VM not in /api/vms');
+    if (vm.cpus !== wantCpus) throw new Error(`installed VM has ${vm.cpus} vCPU, expected ${wantCpus}`);
     appUrl = `http://${HOST}:${20000 + vm.id}/`;
     times.install = el();
     log(`install: OK (vm id ${vm.id}, ${vm.cpus} vCPU, ${vm.ram_mb} MB, ip ${vm.ip_address}, app ${appUrl})`);
@@ -247,16 +257,35 @@ try {
     // SSO: the provisioned app should offer the FlyNAS OAuth source, and
     // its redirect must point at this FlyNAS.
     if (APP === 'Forgejo') {
-        const lp = await fetch(appUrl + 'user/login').then(x => x.text()).catch(() => '');
-        if (!/\/user\/oauth2\/flynas/.test(lp)) throw new Error('Forgejo login page has no "Sign in with flynas" link');
+        // The recipe registers the OAuth source only after Forgejo answers
+        // HTTP (it runs `forgejo admin auth add-oauth` once the web server
+        // is up), so under TCG the link can lag the first 200 by a minute
+        // or more.
+        let lp = '';
+        for (let i = 0; i < 40; i++) {
+            lp = await fetch(appUrl + 'user/login').then(x => x.text()).catch(() => '');
+            if (/\/user\/oauth2\/flynas/.test(lp)) break;
+            await sleep(15000);
+        }
+        if (!/\/user\/oauth2\/flynas/.test(lp)) throw new Error('Forgejo login page has no "Sign in with flynas" link after 10 min');
+        times.oauthLink = el();
         const rr = await fetch(appUrl + 'user/oauth2/flynas', { redirect: 'manual' });
         const loc = rr.headers.get('location') || '';
-        if (!(rr.status >= 300 && rr.status < 400 && loc.includes(HOST) && /authorize/.test(loc)))
+        let lh = ''; try { lh = new URL(loc).hostname; } catch (e) { /* bad URL */ }
+        if (!(rr.status >= 300 && rr.status < 400 && lh === HOST && /authorize/.test(loc)))
             throw new Error(`OAuth redirect: ${rr.status} ${loc}`);
         log(`SSO: Forgejo sends "Sign in with flynas" to ${loc.split('?')[0]}: OK`);
         // Full round trip in the browser, which holds a FlyNAS session:
         // Forgejo -> FlyNAS /authorize -> callback -> Forgejo.
         await login(page);
+        // Log the redirect chain, so a failed round trip shows where it broke.
+        const hops = [];
+        const onResp = (r) => {
+            const u = r.url().split('?')[0];
+            if (/\/(api\/oidc|user\/oauth2|user\/login|user\/link_account)/.test(u))
+                hops.push(`${r.status()} ${u}${r.headers().location ? ' -> ' + r.headers().location.split('?')[0] : ''}`);
+        };
+        page.on('response', onResp);
         await page.goto(appUrl + 'user/oauth2/flynas', { waitUntil: 'networkidle0', timeout: 120000 }).catch(() => {});
         for (let i = 0; i < 20 && /\/api\/oidc\/authorize/.test(page.url()); i++) await sleep(1500);
         if (/\/user\/link_account/.test(page.url())) {
@@ -269,6 +298,8 @@ try {
             });
             await page.waitForNavigation({ waitUntil: 'networkidle0', timeout: 120000 }).catch(() => {});
         }
+        page.off('response', onResp);
+        for (const h of hops) log(`  hop: ${h}`);
         const fin = page.url();
         const signedIn = await page.evaluate(() =>
             !!document.querySelector('a[href="/user/logout"], a[href*="/user/settings"], img.avatar'));

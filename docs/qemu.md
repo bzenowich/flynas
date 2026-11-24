@@ -629,3 +629,27 @@ The coordinator puts these in every agent prompt.
   - **Console noise:** "poll index 3 no-action … events=00000000" comes
     from QEMU passing `events=0` pollfds (`sys_generic.c` krateprintf). It's
     harmless.
+
+- **2026-11-24, agent B, T8 rerun after the libthr + 0007 fixes: Forgejo and Vaultwarden both pass** with `tools/uitest/test-pi-vms.mjs`.
+  - **Forgejo** (`results/t8-ui-run5.log`, 2 vCPU / 2048 MB, guest started 18:20:29):
+    - docker installing at 18:28;
+    - dockerd up at 18:32:39 (10 s after `rc-service docker start`);
+    - pull done at 18:38:35 (the first layer finished at 18:34);
+    - first 200 through `:20001` at 18:41:03 (**+20.6 min**);
+    - OAuth source registered at 18:41:57;
+    - browser SSO round trip OK at 18:42:04;
+    - Stop OK, then Start → 200 again in 622 s;
+    - Delete and NAT off OK.
+  - **Vaultwarden** (`results/t8-ui-vw-run3.log`, **4 vCPU** / 1024 MB, guest started 19:50:42):
+    - dockerd up at 20:01:52 (65 s);
+    - pull done at 20:09:06;
+    - first 200 at 20:09:51 (**+19.2 min**);
+    - recipe reports "SSO: ENABLED (prevalidate issued a token)";
+    - Stop/Start → 200 in 556 s;
+    - Delete OK.
+    - The two 1-vCPU attempts never got dockerd up within 15–20 min. QMP showed the vCPU at 100%, mostly in the guest kernel, and not halted. So app VMs on TCG now default to 4 vCPUs (`util/vmhost.lua` `app_cpus`); x86 is unchanged.
+  - **Bugs found and fixed:**
+    - `/usr/local/flynas/run` was 755 root, so `util/jwt.lua` could not stage openssl input there. Every PKCE token exchange failed with `invalid_grant`/`pkce`, and Forgejo bounced back to `/user/login`. `install.sh` now makes it 2770 root:flynas. This affects x86 installs too.
+    - Without `external_url`, OIDC discovery fetched over the bridge advertised `http://10.77.0.1/api/oidc/authorize`, which a LAN browser can't reach. `oidc.lua` now falls back to `config.browser_base`, which records the admin's scheme://host at app install.
+    - The recipes put docker in the OpenRC `boot` runlevel. There it refuses to start ("cannot start docker as networking would not start"), so apps never came back after a VM restart. It now goes in `default`; I verified this by rebooting an overlay copy of the forgepi disk.
+    - The dockerd wait is now deadline-based: 20 min, with `timeout 90 docker info`.

@@ -175,6 +175,11 @@ chgrp -R "$FLYNAS_GROUP" "$FLYNAS_DIR"
 chmod 2775 "$FLYNAS_DIR"
 chmod 0700 "${FLYNAS_DIR}/seeds"
 chown root:"$FLYNAS_GROUP" "${FLYNAS_DIR}/seeds" "${FLYNAS_DIR}/images"
+# run/ is www's private scratch: util/jwt.lua stages openssl input there (PKCE
+# S256 check, id_token signing) and backup.lua keeps its job/status files there.
+# Group-writable or every OIDC token exchange fails ("invalid_grant": pkce).
+chown root:"$FLYNAS_GROUP" "${FLYNAS_DIR}/run"
+chmod 2770 "${FLYNAS_DIR}/run"
 
 chgrp "$FLYNAS_GROUP" /var/run/flynas /var/log/flynas
 chmod 2775 /var/run/flynas /var/log/flynas

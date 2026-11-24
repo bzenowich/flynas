@@ -9,8 +9,13 @@ local _M = {}
 local ARCHES = {
     x64   = { arch = "x86_64",  qemu = "/usr/local/bin/qemu-system-x86_64",
               accel = "nvmm", emulated = false },
+    -- app_cpus: under TCG each vCPU is one host thread doing the emulation,
+    -- so a 1-vCPU guest gets one Pi core at best and Docker-based apps crawl
+    -- (Vaultwarden at 1 vCPU had no dockerd after 20 min). App VMs therefore
+    -- get all 4 cores; overcommitting several VMs is fine, since idle vCPUs
+    -- sleep in WFI. Hosts without app_cpus use the template's default.
     arm64 = { arch = "aarch64", qemu = "/usr/local/bin/qemu-system-aarch64",
-              accel = "tcg",  emulated = true },
+              accel = "tcg",  emulated = true, app_cpus = 4 },
 }
 
 local function exists(path)
@@ -29,6 +34,13 @@ function _M.info()
         accel = a.accel,
         emulated = a.emulated or false,
     }
+end
+
+-- Default vCPU count for an app VM on this host: the host's app_cpus when
+-- set (TCG), else the template's own default.
+function _M.app_cpus(template_default)
+    local a = ARCHES[jit and jit.arch] or {}
+    return a.app_cpus or template_default
 end
 
 -- Reply 503 and return false when VMs cannot run here (no QEMU), so the

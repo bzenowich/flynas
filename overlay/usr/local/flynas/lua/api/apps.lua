@@ -66,6 +66,8 @@ function _M.list()
         "default_disk_gb, monitor_type, monitor_port, monitor_path " ..
         "FROM app_templates ORDER BY name") or {}
     conn:close()
+    -- Show what install will actually use on this host (4 under TCG).
+    for _, a in ipairs(apps) do a.default_cpus = vmhost.app_cpus(a.default_cpus) end
     json.response({ apps = apps, host = vmhost.info() })
 end
 
@@ -93,7 +95,7 @@ function _M.install(id, body)
         return
     end
 
-    local cpus = math.floor(tonumber(body.cpus) or tpl.default_cpus or 1)
+    local cpus = math.floor(tonumber(body.cpus) or vmhost.app_cpus(tpl.default_cpus) or 1)
     local ram = math.floor(tonumber(body.ram_mb) or tpl.default_ram_mb or 1024)
     local disk = math.floor(tonumber(body.disk_gb) or tpl.default_disk_gb or 20)
     local volume = body.volume

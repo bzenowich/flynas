@@ -21,7 +21,8 @@ local TOKEN_TTL = 3600     -- id/access token lifetime
 -- trust). install stashes this and the app's recipe injects it as the app's
 -- configured issuer, so it equals the request-relative issuer() the app sees
 -- when it fetches discovery/token over the bridge. §2.11 #5.
-local BRIDGE_ISSUER = "http://10.77.0.1/api/oidc"
+local BRIDGE_HOST = "10.77.0.1"
+local BRIDGE_ISSUER = "http://" .. BRIDGE_HOST .. "/api/oidc"
 
 local _M = {}
 
@@ -57,11 +58,21 @@ end
 -- carries the app's own server-to-server calls. Admins set `external_url`
 -- (e.g. https://nas.example.com) in config; unset ⇒ fall back to the
 -- request-relative issuer (correct in dev where browser and app share a host).
+--
+-- Without external_url, discovery fetched by an app VM over the bridge would
+-- otherwise advertise http://10.77.0.1/api/oidc/authorize, which a LAN
+-- browser cannot reach. Fall back to `browser_base`: the scheme://host[:port]
+-- the admin's browser used when it last installed an app (recorded by
+-- provision_for_vm), i.e. the same host the app's redirect_uri/ROOT_URL use.
 local function authorize_base(conn)
-    local row = conn:query_one(
-        "SELECT value FROM config WHERE key = 'external_url'")
-    if row and row.value and #row.value > 0 then
-        return (row.value:gsub("/+$", "")) .. "/api/oidc"
+    for _, key in ipairs({ "external_url", "browser_base" }) do
+        local row = conn:query_one(
+            "SELECT value FROM config WHERE key = ?", key)
+        if row and row.value and #row.value > 0 then
+            if key == "external_url" or ngx.var.http_host == BRIDGE_HOST then
+                return (row.value:gsub("/+$", "")) .. "/api/oidc"
+            end
+        end
     end
     return issuer()
 end
@@ -453,6 +464,14 @@ function _M.provision_for_vm(conn, vm, tpl, app_base)
     -- https request, but the value we bake into the guest must be the URL the
     -- guest itself can reach (10.77.0.1 over http). §2.11 #5.
     local iss = BRIDGE_ISSUER
+    -- Remember the browser-facing FlyNAS base for authorize_base() (used
+    -- only while config.external_url is unset).
+    local host = ngx.var.http_host
+    if host and host ~= BRIDGE_HOST then
+        conn:query(
+            "INSERT OR REPLACE INTO config (key, value) VALUES ('browser_base', ?)",
+            (ngx.var.scheme or "https") .. "://" .. host)
+    end
     conn:query(
         "INSERT OR REPLACE INTO app_provisioning " ..
         "(vm_id, oidc_client_id, oidc_secret, redirect_uri, issuer, delivered) " ..
