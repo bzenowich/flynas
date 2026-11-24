@@ -1,0 +1,224 @@
+#!/bin/sh
+# arm-flynas-runtime [WORK] — cross-build the FlyNAS web stack for the Pi
+# (aarch64 DragonFly) and pack it as WORK/flynas-runtime-aarch64.tgz.
+#
+# The Pi has no compiler and no pkg, so everything install.sh would get
+# from `pkg install` (openresty + LuaJIT, cjson, sqlite3, libargon2, pcre2)
+# plus the two C programs it would compile (flynas-helper, flcrypt) is
+# built here with the arm64 port's toolchain (tools/host/ubin/cc, clang-18
+# + lld against tools/sysroot) and installed on the Pi by
+#     FLYNAS_RUNTIME=/path/flynas-runtime-aarch64.tgz sh install.sh
+# Versions match h2dev's packages (openresty 1.25.3.1, sqlite 3.46.1,
+# argon2 20190702); nginx links the base system's private LibreSSL.
+#
+# nginx's configure runs its test programs, so a reachable Pi is needed
+# for that step: PI_SSH (default: the tools/pisd key, root@$PI_HOST).
+#
+# Patches (all small, all applied here):
+#  - LuaJIT Makefile: DragonFly as a cross target (LUAJIT_OS_BSD).
+#  - LuaJIT lj_mcode.c: MAP_TRYFIXED on the mcode hints.  Without it every
+#    trace aborts "failed to allocate mcode memory" (DragonFly places hinted
+#    maps above the heap reservation, beyond arm64's +-128 MB branch range)
+#    and the JIT livelocks flushing and retrying.
+#  - LuaJIT lj_err.c: register JIT unwind info as an FDE, as on macOS —
+#    the sysroot's libgcc_eh is LLVM libunwind, whose __register_frame
+#    takes one FDE ("bad fde: FDE is really a CIE" otherwise).
+#  - ngx_lua: LibreSSL defines SSL_ERROR_WANT_CLIENT_HELLO_CB but has no
+#    SSL_client_hello_* API; treat it as absent.
+#  - nginx: -DOPENSSL_NO_ENGINE (LibreSSL 3.6 ships no engine.h).
+#
+# JIT note: LuaJIT flushes the icache from user mode (__clear_cache reads
+# CTR_EL0, then DC CVAU / IC IVAU), so the kernel must set SCTLR_EL1.UCT
+# and UCI (locore.s, 2026-11-23); older Pi kernels SIGILL on the first trace.
+set -e
+
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+T=$REPO/tools
+WORK=${1:-$T/ports/flynas-pi}
+UB=$T/host/ubin
+SYS=$T/sysroot
+CC=$UB/cc
+PI_HOST=${PI_HOST:-192.168.25.194}
+PI_SSH=${PI_SSH:-"ssh -F /dev/null -i $T/pisd/id_ed25519 -o ConnectTimeout=10 -o UserKnownHostsFile=$T/pisd/known_hosts root@$PI_HOST"}
+J=${J:--j2}
+
+SRC=$WORK/src B=$WORK/build ST=$WORK/stage RT=$WORK/rt
+mkdir -p "$SRC" "$B"
+XC="--host=aarch64-unknown-dragonfly --build=x86_64-linux-gnu --prefix=/usr/local \
+    CC=$CC AR=llvm-ar-18 RANLIB=llvm-ranlib-18 STRIP=llvm-strip-18 NM=llvm-nm-18"
+
+step() { echo "== $*"; }
+
+fetch() {	# fetch URL FILE SHA256
+    if [ ! -f "$SRC/$2" ]; then
+        curl -fL -o "$SRC/$2.part" "$1" && mv "$SRC/$2.part" "$SRC/$2"
+    fi
+    echo "$3  $SRC/$2" | sha256sum -c --quiet
+}
+
+fetch https://openresty.org/download/openresty-1.25.3.1.tar.gz \
+    openresty-1.25.3.1.tar.gz \
+    32ec1a253a5a13250355a075fe65b7d63ec45c560bbe213350f0992a57cd79df
+fetch https://www.sqlite.org/2024/sqlite-autoconf-3460100.tar.gz \
+    sqlite-autoconf-3460100.tar.gz \
+    67d3fe6d268e6eaddcae3727fce58fcc8e9c53869bdd07a0c61e38ddf2965071
+fetch https://github.com/P-H-C/phc-winner-argon2/archive/refs/tags/20190702.tar.gz \
+    20190702.tar.gz \
+    daf972a89577f8772602bf2eb38b6a3dd3d922bf5724d45e7f9589b5e830442c
+fetch https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.43/pcre2-10.43.tar.gz \
+    pcre2-10.43.tar.gz \
+    889d16be5abb8d05400b33c25e151638b8d4bac0e2d9c76e9d6923118ae8a34e
+
+rm -rf "$B"/* "$ST" "$RT"
+for f in openresty-1.25.3.1 sqlite-autoconf-3460100 20190702 pcre2-10.43; do
+    tar -xzf "$SRC/$f.tar.gz" -C "$B"
+done
+
+step sqlite
+cd "$B/sqlite-autoconf-3460100"
+eval ./configure $XC \
+    CFLAGS='"-O2 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1"' \
+    --enable-shared --disable-static > ../sqlite.log 2>&1
+make $J >> ../sqlite.log 2>&1
+make install DESTDIR="$ST" >> ../sqlite.log 2>&1
+
+step pcre2
+cd "$B/pcre2-10.43"
+eval ./configure $XC --enable-jit --disable-pcre2grep-libz \
+    --disable-pcre2grep-libbz2 > ../pcre2.log 2>&1
+make $J >> ../pcre2.log 2>&1
+make install DESTDIR="$ST" >> ../pcre2.log 2>&1
+
+step argon2
+cd "$B/phc-winner-argon2-20190702"
+make CC="$CC" AR=llvm-ar-18 OPTTARGET=none LIBRARY_REL=lib PREFIX=/usr/local \
+    libs > ../argon2.log 2>&1
+cp libargon2.so.1 "$ST/usr/local/lib/"
+ln -sf libargon2.so.1 "$ST/usr/local/lib/libargon2.so"
+cp include/argon2.h "$ST/usr/local/include/"
+
+OR=$B/openresty-1.25.3.1/bundle
+
+step luajit
+cd "$OR/LuaJIT-2.1-20231117"
+python3 - <<'EOF'
+p = 'src/Makefile'; s = open(p).read()
+a = "    HOST_XCFLAGS+= -DLUAJIT_OS=LUAJIT_OS_OTHER\n"
+assert s.count(a) == 1
+s = s.replace(a, "  ifeq (DragonFly,$(TARGET_SYS))\n"
+    "    HOST_XCFLAGS+= -DLUAJIT_OS=LUAJIT_OS_BSD\n  else\n" + a + "  endif\n")
+open(p, 'w').write(s)
+p = 'src/lj_err.c'; s = open(p).read()
+a = "#if LJ_TARGET_OSX\n#define ERR_FRAME_JIT_OFS_REGISTER"
+assert s.count(a) == 1
+s = s.replace(a, "/* LLVM libunwind (macOS, DragonFly arm64 libgcc_eh) wants the FDE. */\n"
+    "#if LJ_TARGET_OSX || defined(__DragonFly__)\n#define ERR_FRAME_JIT_OFS_REGISTER")
+open(p, 'w').write(s)
+p = 'src/lj_mcode.c'; s = open(p).read()
+a = "  void *p = mmap((void *)hint, sz, prot|MCPROT_CREATE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+assert s.count(a) == 1
+s = s.replace(a, "#ifdef MAP_TRYFIXED\n"
+    "  /* DragonFly moves plain hints above the heap reservation, far out of\n"
+    "  ** branch range; TRYFIXED takes the hint if free, else fails. */\n"
+    "  void *p = mmap((void *)hint, sz, prot|MCPROT_CREATE,\n"
+    "\t\t MAP_PRIVATE|MAP_ANONYMOUS|(hint ? MAP_TRYFIXED : 0), -1, 0);\n"
+    "#else\n" + a + "#endif\n")
+open(p, 'w').write(s)
+EOF
+LJ="HOST_CC=gcc CC=$CC TARGET_SYS=DragonFly PREFIX=/usr/local"
+make $J $LJ TARGET_AR='llvm-ar-18 rcus' TARGET_STRIP=llvm-strip-18 \
+    XCFLAGS=-DLUAJIT_ENABLE_LUA52COMPAT > ../../../luajit.log 2>&1
+make install $LJ DESTDIR="$ST" >> ../../../luajit.log 2>&1
+
+step "lua modules"
+LL=$ST/usr/local/lualib
+mkdir -p "$LL"
+(cd "$OR/lua-cjson-2.1.0.13" && $CC -O2 -fPIC -shared \
+    -I"$ST/usr/local/include/luajit-2.1" -o "$LL/cjson.so" \
+    lua_cjson.c strbuf.c fpconv.c)
+(cd "$OR/lua-resty-signal-0.03" && $CC -O2 -fPIC -shared \
+    -o "$LL/librestysignal.so" resty_signal.c)
+for d in "$OR"/lua-resty-*/ "$OR"/lua-tablepool-*/; do
+    [ -d "$d/lib" ] && cp -R "$d/lib/." "$LL/"
+done
+
+step nginx
+python3 - "$OR/ngx_lua-0.10.26/src/ngx_http_lua_ssl_client_helloby.c" <<'EOF'
+import sys
+p = sys.argv[1]; s = open(p).read()
+a = '#if (NGX_HTTP_SSL)\n'
+s = s.replace(a, a + '\n/* LibreSSL defines the error code but has no client-hello API. */\n'
+    '#ifdef LIBRESSL_VERSION_NUMBER\n#undef SSL_ERROR_WANT_CLIENT_HELLO_CB\n#endif\n', 1)
+open(p, 'w').write(s)
+EOF
+# configure runs its probes on the Pi: the binary goes over ssh, its
+# stdout and exit status come back.
+# (root's shell on the Pi is csh, hence the uploaded sh script)
+printf '%s\n' 'n=/tmp/ngxt.$$; cat > $n; chmod 755 $n; $n; r=$?; rm -f $n; exit $r' |
+    $PI_SSH 'cat > /var/tmp/ngxrun.sh'
+cat > "$WORK/ngxrun" <<EOF
+#!/bin/sh
+exec $PI_SSH 'sh /var/tmp/ngxrun.sh' < "\$1"
+EOF
+chmod 755 "$WORK/ngxrun"
+cd "$OR/nginx-1.25.3"
+R=$WORK/ngxrun python3 - <<'EOF'
+import os
+R = os.environ['R']
+def sub(p, pairs):
+    s = open(p).read()
+    for a, b in pairs:
+        assert a in s, (p, a)
+        s = s.replace(a, b)
+    open(p, 'w').write(s)
+sub('auto/feature', [('/bin/sh -c $NGX_AUTOTEST', R + ' $NGX_AUTOTEST'),
+                     ('`$NGX_AUTOTEST`', '`' + R + ' $NGX_AUTOTEST`')])
+sub('auto/types/sizeof', [('ngx_size=`$NGX_AUTOTEST`', 'ngx_size=`' + R + ' $NGX_AUTOTEST`')])
+sub('auto/endianness', [('    if $NGX_AUTOTEST >/dev/null', '    if ' + R + ' $NGX_AUTOTEST >/dev/null')])
+EOF
+mkdir -p "$WORK/linklib"
+ln -sf "$SYS/usr/lib/priv/libprivate_ssl.so" "$WORK/linklib/libssl.so"
+ln -sf "$SYS/usr/lib/priv/libprivate_crypto.so" "$WORK/linklib/libcrypto.so"
+LUAJIT_INC=$ST/usr/local/include/luajit-2.1 LUAJIT_LIB=$ST/usr/local/lib \
+./configure --crossbuild=DragonFly::aarch64 --with-cc="$CC" \
+    --prefix=/usr/local/nginx --user=www --group=www \
+    --with-cc-opt="-O2 -I$ST/usr/local/include -I$SYS/usr/include/priv -DNGX_LUA_ABORT_AT_PANIC -DOPENSSL_NO_ENGINE" \
+    --with-ld-opt="-L$ST/usr/local/lib -L$WORK/linklib -L$SYS/usr/lib/priv -Wl,-rpath,/usr/local/lib:/usr/lib/priv" \
+    --with-http_ssl_module --with-http_v2_module --with-http_auth_request_module \
+    --with-threads --without-http_ssi_module --without-http_userid_module \
+    --without-http_uwsgi_module --without-http_scgi_module \
+    --without-http_memcached_module --without-mail_pop3_module \
+    --without-mail_imap_module --without-mail_smtp_module \
+    --add-module=../ngx_devel_kit-0.3.3 --add-module=../ngx_lua-0.10.26 \
+    > ../../../nginx.log 2>&1
+make $J >> ../../../nginx.log 2>&1
+make install DESTDIR="$ST" >> ../../../nginx.log 2>&1
+
+step "flynas-helper, flcrypt"
+mkdir -p "$RT/usr/local/flynas/bin" "$RT/usr/local/sbin"
+F=$REPO/overlay/usr/local/flynas
+$CC -O2 -static -o "$RT/usr/local/flynas/bin/flynas-helper" "$F/scripts/flynas-helper.c"
+sh "$F/src/flcrypt/build-arm.sh" "$RT/usr/local/sbin/flcrypt" > /dev/null
+
+step "runtime tree"
+mkdir -p "$RT/usr/local/nginx/sbin" "$RT/usr/local/nginx/conf" \
+    "$RT/usr/local/nginx/logs" "$RT/usr/local/bin" "$RT/usr/local/lib" \
+    "$RT/usr/local/libdata/ldconfig"
+cp "$ST/usr/local/nginx/sbin/nginx" "$RT/usr/local/nginx/sbin/"
+cp "$ST/usr/local/nginx/conf/mime.types" "$RT/usr/local/nginx/conf/"
+ln -s /usr/local/nginx/sbin/nginx "$RT/usr/local/bin/openresty"
+cp -P "$ST/usr/local/bin/sqlite3" "$ST/usr/local/bin/luajit" \
+    "$ST"/usr/local/bin/luajit-2.1.* "$RT/usr/local/bin/"
+cp -P "$ST"/usr/local/lib/lib*.so* "$RT/usr/local/lib/"
+rm -f "$RT"/usr/local/lib/libpcre2-posix*
+cp -R "$LL" "$RT/usr/local/"
+mkdir -p "$RT/usr/local/share"	# jit.* modules (-jv, -jdump)
+cp -R "$ST"/usr/local/share/luajit-2.1* "$RT/usr/local/share/"
+# ffi.load("sqlite3") / ("argon2") resolve through the ld-elf hints
+echo /usr/local/lib > "$RT/usr/local/libdata/ldconfig/flynas"
+find "$RT" -type f \( -perm -u+x -o -name '*.so*' \) \
+    -exec llvm-strip-18 --strip-unneeded {} \; 2>/dev/null || true
+
+OUT=$WORK/flynas-runtime-aarch64.tgz
+tar -czf "$OUT" --owner=0 --group=0 --mode=go-w -C "$RT" usr
+ls -l "$OUT"

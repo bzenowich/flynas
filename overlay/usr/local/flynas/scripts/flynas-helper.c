@@ -32,6 +32,9 @@
 #include <sys/linker.h>
 #include <sys/module.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <sys/diskslice.h>
+#include <stdint.h>
 
 #define MAX_NAME_LEN 32
 #define MAX_SHELL_LEN 64
@@ -40,7 +43,6 @@
 #define MAX_VOL_DISKS 8
 #define PW_CMD "/usr/sbin/pw"
 #define SMARTCTL_CMD "/usr/local/sbin/smartctl"
-#define FDISK_CMD "/sbin/fdisk"
 #define NEWFS_HAMMER2_CMD "/sbin/newfs_hammer2"
 #define MOUNT_HAMMER2_CMD "/sbin/mount_hammer2"
 #define HAMMER2_CMD "/sbin/hammer2"
@@ -2439,15 +2441,29 @@ int main(int argc, char *argv[])
         rc = run(SMARTCTL_CMD, args);
 
     } else if (strcmp(cmd, "diskinfo") == 0) {
-        /* Read-only geometry summary (fdisk -s prints "N cyl M hd K sec") */
+        /*
+         * Read-only size: "/dev/da0: <bytes> bytes <n> blksize", from the
+         * disk layer (DIOCGPART).  Not fdisk -s: that rounds to BIOS
+         * cylinders, and fdisk is only built on x86_64 (not on the Pi).
+         */
         if (argc != 3)
             die("usage: flynas-helper diskinfo <disk>");
         if (!valid_disk(argv[2]))
             die("invalid disk name");
         char dev[64];
+        struct partinfo pinfo;
         snprintf(dev, sizeof(dev), "/dev/%s", argv[2]);
-        char *args[] = { "fdisk", "-s", dev, NULL };
-        rc = run(FDISK_CMD, args);
+        int dfd = open(dev, O_RDONLY);
+        if (dfd < 0)
+            die("cannot open disk");
+        if (ioctl(dfd, DIOCGPART, &pinfo) < 0) {
+            close(dfd);
+            die("DIOCGPART failed");
+        }
+        close(dfd);
+        printf("%s: %ju bytes %d blksize\n", dev,
+               (uintmax_t)pinfo.media_size, pinfo.media_blksize);
+        rc = 0;
 
     } else if (strcmp(cmd, "diskid") == 0) {
         /* Read-only: the path volcreate puts in the mount spec */

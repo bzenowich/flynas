@@ -5,6 +5,9 @@
 #
 # Optional:
 #   FLYNAS_ALPINE_IMAGE=/path/to/alpine.qcow2  install the app-VM base image
+#   FLYNAS_RUNTIME=/path/flynas-runtime-aarch64.tgz
+#       install a prebuilt web stack + helper instead of pkg + cc: the
+#       Raspberry Pi, which has neither (built by bin/arm-flynas-runtime)
 #
 # What this leaves behind: OpenResty serving the UI/API over TLS, the setuid
 # helper, the guest-VM plumbing (NVMM, dnsmasq, pf, seed/image dirs), and the
@@ -37,6 +40,15 @@ if [ "$(uname -s)" != "DragonFly" ]; then
     exit 1
 fi
 
+# App VMs need NVMM (x86_64 only); elsewhere FlyNAS is storage-only.
+HAVE_VMS=no
+[ "$(uname -p)" = "x86_64" ] && HAVE_VMS=yes
+RUNTIME="${FLYNAS_RUNTIME:-}"
+if [ -n "$RUNTIME" ] && [ ! -f "$RUNTIME" ]; then
+    echo "Error: FLYNAS_RUNTIME=$RUNTIME not found" >&2
+    exit 1
+fi
+
 if [ ! -d "$OVERLAY_DIR" ]; then
     echo "Error: no overlay/ next to install.sh (run from a checkout)" >&2
     exit 1
@@ -47,15 +59,32 @@ fi
 # Beyond the web stack: dnsmasq serves DHCP reservations on the guest bridge,
 # qemu runs the app VMs under NVMM, and cdrtools supplies the `mkisofs` that
 # builds each guest's NoCloud `cidata` seed.
-step "Installing packages"
-ASSUME_ALWAYS_YES=yes pkg install -y \
-    openresty git sqlite3 lua51-cjson libargon2 \
-    dnsmasq qemu cdrtools
+if [ -n "$RUNTIME" ]; then
+    # openresty/LuaJIT, cjson, sqlite3, libargon2, pcre2, flynas-helper
+    # and flcrypt, cross-built; libs in /usr/local/lib via the hints file
+    step "Installing prebuilt runtime $(basename "$RUNTIME")"
+    tar -xzpf "$RUNTIME" -C /
+    ldconfig -m /usr/local/lib
+elif [ "$HAVE_VMS" = yes ]; then
+    step "Installing packages"
+    ASSUME_ALWAYS_YES=yes pkg install -y \
+        openresty git sqlite3 lua51-cjson libargon2 \
+        dnsmasq qemu cdrtools
+else
+    step "Installing packages"
+    ASSUME_ALWAYS_YES=yes pkg install -y \
+        openresty git sqlite3 lua51-cjson libargon2
+fi
 
-for cmd in /usr/local/bin/mkisofs /usr/local/sbin/dnsmasq \
-           /usr/local/bin/qemu-system-x86_64; do
-    [ -x "$cmd" ] || warn "$cmd missing after package install"
+for cmd in /usr/local/bin/openresty /usr/local/bin/sqlite3; do
+    [ -x "$cmd" ] || warn "$cmd missing after install"
 done
+if [ "$HAVE_VMS" = yes ]; then
+    for cmd in /usr/local/bin/mkisofs /usr/local/sbin/dnsmasq \
+               /usr/local/bin/qemu-system-x86_64; do
+        [ -x "$cmd" ] || warn "$cmd missing after package install"
+    done
+fi
 
 # --- Group ---
 #
@@ -72,14 +101,27 @@ pw groupmod "$FLYNAS_GROUP" -m www
 # `/.` not `/` — with a trailing slash BSD cp would create /overlay.
 step "Deploying files"
 cp -R "${OVERLAY_DIR}/." /
-chmod +x /usr/local/etc/rc.d/flynas
+chmod +x /usr/local/etc/rc.d/flynas /usr/local/etc/rc.d/flvolumes \
+    /usr/local/etc/rc.d/flcrypt
 chmod +x "${FLYNAS_DIR}"/cron/*.sh 2>/dev/null || true
 
 # --- Compile and install setuid helper ---
 
-step "Building flynas-helper"
 mkdir -p "${FLYNAS_DIR}/bin"
-cc -o "${FLYNAS_DIR}/bin/flynas-helper" "${FLYNAS_DIR}/scripts/flynas-helper.c"
+if [ -n "$RUNTIME" ]; then
+    step "Using prebuilt flynas-helper and flcrypt"
+    [ -x "${FLYNAS_DIR}/bin/flynas-helper" ] \
+        || { echo "Error: runtime has no flynas-helper" >&2; exit 1; }
+else
+    step "Building flynas-helper"
+    cc -o "${FLYNAS_DIR}/bin/flynas-helper" "${FLYNAS_DIR}/scripts/flynas-helper.c"
+    # flcrypt (encrypted volumes); without it only plain volumes work
+    step "Building flcrypt"
+    cc -O2 -I/usr/include/priv -o /usr/local/sbin/flcrypt \
+        "${FLYNAS_DIR}/src/flcrypt/flcrypt.c" \
+        -L/usr/lib/priv -lprivate_crypto -ldevmapper -lprop -lutil \
+        || warn "flcrypt build failed; encrypted volumes will not work"
+fi
 chown root:"$FLYNAS_GROUP" "${FLYNAS_DIR}/bin/flynas-helper"
 chmod 4750 "${FLYNAS_DIR}/bin/flynas-helper"
 
@@ -140,6 +182,8 @@ chgrp "$FLYNAS_GROUP" "${FLYNAS_DIR}/oidc_key.pem" "${FLYNAS_DIR}/oidc_pub.pem"
 chmod 640 "${FLYNAS_DIR}/oidc_key.pem"
 chmod 644 "${FLYNAS_DIR}/oidc_pub.pem"
 
+if [ "$HAVE_VMS" = yes ]; then
+
 # --- NVMM (hardware virtualisation for app VMs) ---
 #
 # Without this every app VM silently falls back to emulation and a guest that
@@ -184,6 +228,10 @@ if [ ! -f "$ALPINE_DEST" ]; then
     warn "no ${ALPINE_DEST} — apps cannot be provisioned until one is supplied"
     warn "  (Alpine nocloud qcow2, patched with no_timer_check; then re-run"
     warn "   with FLYNAS_ALPINE_IMAGE=/path/to/alpine.qcow2)"
+fi
+
+else
+    step "Skipping app-VM setup (no NVMM on $(uname -p); storage-only)"
 fi
 
 # --- Cron ---

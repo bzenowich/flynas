@@ -154,13 +154,10 @@ function _M.disks()
         if not (name:match("^cd%d") or name:match("^vn%d") or name:match("^md%d")) then
             local disk = { name = name, device = "/dev/" .. name }
 
-            -- Size from geometry: "/dev/vbd1: 8322 cyl 16 hd 63 sec"
+            -- Size: "/dev/vbd1: 4294967296 bytes 512 blksize"
             local geom = capture("/usr/local/flynas/bin/flynas-helper diskinfo " .. name)
             if geom then
-                local cyl, hd, sec = geom:match("(%d+)%s+cyl%s+(%d+)%s+hd%s+(%d+)%s+sec")
-                if cyl then
-                    disk.size_bytes = tonumber(cyl) * tonumber(hd) * tonumber(sec) * 512
-                end
+                disk.size_bytes = tonumber(geom:match("(%d+) bytes"))
             end
 
             -- SMART health + serial (virtio disks report nothing; that's fine)

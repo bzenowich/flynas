@@ -87,10 +87,7 @@ function _M.disks()
 
             local geom = capture(HELPER .. " diskinfo " .. name)
             if geom then
-                local cyl, hd, sec = geom:match("(%d+)%s+cyl%s+(%d+)%s+hd%s+(%d+)%s+sec")
-                if cyl then
-                    disk.size_bytes = tonumber(cyl) * tonumber(hd) * tonumber(sec) * 512
-                end
+                disk.size_bytes = tonumber(geom:match("(%d+) bytes"))
             end
 
             local smart = capture(HELPER .. " smart " .. name)

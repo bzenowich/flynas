@@ -2318,6 +2318,65 @@ DragonFly install onto a USB disk.
 suite passes against it (minus VM-app tests), and the bitrot self-heal test
 set (A–L in `../hammer2-raid6/docs/bitrot.md`) passes on USB disks.
 
+**Progress 8a (2026-11-23): FlyNAS installed and serving on the Pi.**
+We took route (b) after all, without user-mode emulation: everything
+is cross-built on the host, not built on the Pi (it has no compiler).
+`bin/arm-flynas-runtime` fetches pinned sources (openresty 1.25.3.1,
+sqlite 3.46.1, argon2 20190702, pcre2 10.43; the same versions as h2dev's
+packages) and builds them with `tools/host/ubin/cc`. nginx links the
+base private LibreSSL 3.6.1. Its `configure` runs each probe binary on
+the Pi over ssh (`ngxrun`). The script also builds cjson and resty.signal,
+copies the resty Lua libraries, cross-builds `flynas-helper` and `flcrypt`,
+and packs `flynas-runtime-aarch64.tgz` (4.5 MB). On the Pi,
+`FLYNAS_RUNTIME=…tgz sh install.sh` unpacks it instead of running `pkg` and
+`cc`. Since `uname -p` is not x86_64, it also skips NVMM, qemu, pf and the
+Alpine image. The tarball registers `/usr/local/lib` through
+`/usr/local/libdata/ldconfig/flynas`, because FFI `ffi.load("sqlite3")`
+resolves through the hints.
+
+Bugs this turned up:
+- **Kernel: SCTLR_EL1.UCT/UCI were clear** (`locore.s` set only
+  M/C/I/SA/SA0). User code reading `CTR_EL0`, or running `DC CVAU` /
+  `IC IVAU` (what `__clear_cache` does after a JIT writes code), trapped,
+  and the process got SIGILL. Both the boot CPU and AP paths now set them
+  (kernel #65).
+- **LuaJIT mcode allocation:** on arm64 LuaJIT needs its machine code
+  within ±128 MB of the VM, so it passes `mmap` a hint. DragonFly moves
+  non-fixed hints above the heap reservation, so every trace aborted with
+  "failed to allocate mcode memory". The JIT then livelocked flushing and
+  retrying, which looked like a hang only on longer loops. The fix is to
+  pass `MAP_TRYFIXED` on hinted allocations; it takes the address if free
+  and fails otherwise, never clobbering a mapping (`vm_mmap.c`).
+- **LuaJIT unwind registration:** the sysroot's `libgcc_eh` is LLVM
+  libunwind, whose `__register_frame` takes a single FDE ("bad fde: FDE is
+  really a CIE"). LuaJIT now registers it the way it does on macOS.
+
+With those fixes, a 3e7-iteration benchmark runs in 0.71 s JIT against
+1.60 s interpreted, and errors unwind through compiled traces.
+
+LibreSSL needed two patches. It defines `SSL_ERROR_WANT_CLIENT_HELLO_CB`
+without the `SSL_client_hello_*` API, so ngx_lua treats it as absent; and
+it has no `engine.h`, so the build passes `-DOPENSSL_NO_ENGINE`.
+
+`flynas-helper diskinfo` now reads `DIOCGPART` (`media_size`) instead of
+running `fdisk -s`. fdisk is x86_64-only in `sbin/Makefile`, and its BIOS
+geometry rounded sizes down anyway.
+
+Checked on the Pi:
+- first-run setup through the API (the helper creates the system account,
+  argon2 hashes the password);
+- every dashboard, storage, network, monitor and VM GET returns 200;
+- `tools/uitest/test-pi.mjs` (login with TOTP; Dashboard, Storage and
+  Network render with da0–da3 sized and mmcsd0 as system) passes.
+
+Still to do:
+- creating a volume from the UI on the Pi: it takes whole disks, so it
+  would wipe the RAID6 suite's 16 GB `s1` slices;
+- smartctl (smartmontools is C++; the sysroot has libc++, but the
+  runtime script doesn't build it yet, so SMART shows "unavailable");
+- the CPU-temperature dashboard tile;
+- hiding VMs/Apps on arm64.
+
 ### Phase 9 — Hardening and performance (open-ended)
 
 - Spectre-v2/BHB: SMCCC `ARCH_WORKAROUND_1` on exception entry from EL0
