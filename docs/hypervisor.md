@@ -1,0 +1,389 @@
+# Hardware virtualization on the Pi: an NVMM backend for arm64
+
+Status: plan, 2026-11-24. Nothing here is implemented yet.
+
+FlyNAS app VMs on the Pi currently run under QEMU's TCG emulation
+(`docs/qemu.md`). That works, but guest CPU work is 3–17× slower than the
+bare Pi:
+- An Alpine guest takes about 190 s to boot.
+- Docker unpacks one image layer in minutes.
+- Installing Forgejo takes tens of minutes.
+
+The Cortex-A72 and the BCM2711's GIC-400 both have the ARMv8
+virtualization extensions. This plan adds an aarch64 backend to
+DragonFly's NVMM and an NVMM accelerator to QEMU's arm target. Guests
+would then run their own code on the CPU at native speed, with QEMU
+emulating only the devices.
+
+## 1. Goals and non-goals
+
+**Goals**
+- `qemu-system-aarch64 -M virt,gic-version=2 -accel nvmm -cpu host` boots
+  edk2 + Alpine aarch64 on the Pi 4 with 1–4 vCPUs.
+- Guest CPU-bound work within 10% of native.
+  - Exit test: xz/gzip from T4 in `docs/qemu.md`.
+- Alpine boots to ssh in under 30 s.
+- The Forgejo docker pull, extract and first HTTP 200 take under 5 min
+  (TCG: about 25 min).
+- FlyNAS picks NVMM automatically when `/dev/nvmm` exists and falls back to
+  TCG otherwise.
+- No change to x86 NVMM behaviour. The MI NVMM changes are boot-tested on
+  h2dev (`bin/arm-x86build`).
+
+**Non-goals (for now)**
+- Nested virtualization and a 32-bit guest EL1.
+- Guest PMU and debug registers: they're trapped and reported as absent.
+- SVE: the A72 doesn't have it.
+- Live migration, device assignment and an IOMMU (the Pi has none
+  usable).
+- VHE (ARMv8.1) hosts. The A72 is ARMv8.0, so the host kernel stays at EL1
+  and the hypervisor is a small EL2 "nVHE" world switcher. A later VHE path
+  for newer boards is possible but isn't designed here.
+
+## 2. Starting point (verified 2026-11-24)
+
+### 2.1 Hardware
+- **CPU:** 4× Cortex-A72 r0p3, ARMv8.0-A, 4 KB/64 KB granules.
+  - EL2 is implemented. The Pi's stock armstub enters the kernel at EL2;
+    `console.log` shows "aarch64: entered at EL2".
+  - Secondary cores are released by spin-table into `mpentry`, which also
+    runs `enter_kernel_el`. So the APs install the hyp stub too if they
+    start at EL2.
+  - **Verify per CPU.** P0 records the EL for every CPU, not only the
+    BSP.
+- **Physical address size:** the A72 PARange is 44 bits. Stage 2 uses a
+  40-bit IPA, a 4 KB granule, starting at level 1 with concatenated
+  tables (VTCR_EL2 T0SZ=24, SL0=1). That's enough for 8 GB of host RAM and
+  the virt machine's memory map.
+- **GIC-400 (GICv2 with virtualization extensions).** DTB
+  `/soc/interrupt-controller@40041000`, `reg`:
+
+  | Region | SoC address | ARM physical (low-peripheral map) |
+  |---|---|---|
+  | GICD (distributor) | 0x40041000 | 0xff841000 |
+  | GICC (CPU interface) | 0x40042000 | 0xff842000 |
+  | GICH (virtual interface control, list registers) | 0x40044000 | 0xff844000 |
+  | GICV (virtual CPU interface) | 0x40046000 | 0xff846000 |
+
+  - The maintenance interrupt is PPI 9 (`interrupts = <1 9 0xf04>`).
+  - The GIC-400 has 4 list registers (read GICH_VTR to confirm).
+- **Generic timer** (`/timer`):
+  - PPIs: secure physical 13, non-secure physical 14, virtual 11,
+    hypervisor 10.
+  - The counter runs at 54 MHz.
+- **No firmware PSCI or SMCCC** with the stock armstub (dfly-arm.md
+  §Hardware facts). The guest's PSCI is provided by us, through HVC to
+  the hypervisor and then to QEMU.
+
+### 2.2 Kernel (fork `arm64` branch)
+- **`locore.s` `enter_kernel_el`.** At EL2 it:
+  - sets HCR_EL2=RW, VPIDR/VMPIDR, CPTR_EL2 with no traps, HSTR=0;
+  - sets CNTHCTL_EL2 to grant EL1 the physical counter *and* the physical
+    timer, with CNTVOFF=0 and VTTBR=0;
+  - installs `hyp_stub_vectors` in VBAR_EL2, then drops to EL1h.
+  - `boot_el` records the BSP's EL.
+- **`hyp_stub.S`.** The only live vector is "synchronous from 64-bit
+  EL1": `msr vbar_el2, x0; eret`. So EL1 can install new EL2 vectors
+  with `hvc #0` and x0 = the physical address of the new vector table.
+  This is the hook the hypervisor loads through. It works the same way as
+  FreeBSD's stub, so it needs no changes beyond what P0 adds.
+- **`gtimer.c`: the host uses the EL1 *virtual* timer** (CNTV_*, PPI 11)
+  for its per-CPU interrupt timer. A guest needs that timer, so P0 moves
+  the host to the physical timer.
+- **`pmap.c`** (2569 lines, written for the port) only knows stage-1
+  formats. There is no stage-2 support yet.
+- **NVMM** (`sys/dev/virtual/nvmm`) is NetBSD's NVMM with a DragonFly OS
+  layer.
+  - `nvmm.c`, `nvmm_dragonfly.c` and `nvmm_internal.h` are machine-
+    independent. Machines, vCPUs, guest memory as a `vmspace`, the ioctl
+    ABI, and fault handling through `os_vmspace_fault()` → `vm_fault()`
+    all live there.
+  - Backends implement `struct nvmm_impl`: ident, init/fini, capability,
+    machine create/destroy/configure, vcpu create/destroy/configure,
+    get/setstate and `vcpu_run`.
+  - Only `nvmm_x86_svm` and `nvmm_x86_vmx` exist.
+  - On x86 the guest vmspace's pmap is switched to the EPT/NPT format by
+    `pmap_ept_transform` / `pmap_npt_transform`
+    (`platform/pc64/x86_64/pmap.c`). The backend flushes TLBs using the
+    pmap's `pm_invgen` generation counter.
+  - The ioctl structures include `nvmm_x86.h`, so the ABI is arch-specific
+    by design.
+- **`lib/libnvmm`:** `libnvmm.c` is MI. `libnvmm_x86.c` (3500 lines) is
+  mostly the x86 instruction emulator for MMIO.
+- **QEMU 9.2.4:**
+  - NVMM support exists only as `target/i386/nvmm` (1300 lines).
+  - Meson enables nvmm only for x86 targets.
+  - `target/arm/hvf/hvf.c` (2300 lines) is an EL1-only arm accelerator. It
+    uses QEMU's userland GIC, PSCI emulation and vtimer handling, and is
+    the template for the arm NVMM accelerator.
+
+### 2.3 Development without the Pi
+QEMU's `virt` machine with `virtualization=on,gic-version=2` emulates EL2
+and the GICv2 virtualization extensions under TCG. `bin/arm-vm` already
+boots our kernel at EL2 that way (dfly-arm.md). This gives a slow but
+debuggable loop: gdbstub, no risk to the Pi, nested TCG. Every phase runs
+there first, and only then on the Pi.
+
+## 3. Design
+
+### 3.1 Split: EL1 kernel module + EL2 world switcher
+- **`nvmm.ko` gains `aarch64/nvmm_aarch64.c` at EL1.** It's an
+  `nvmm_impl` that handles VMIDs, stage-2 setup, vCPU state, exit
+  decoding, the vtimer and virtual IRQ injection, and the vGIC (P5).
+- **`aarch64/nvmm_aarch64_hyp.S` and `nvmm_aarch64_hyp.c` run at EL2.**
+  This code is deliberately tiny:
+  - **Vectors:** an EL2 vector table, loaded at module init on every CPU
+    through the stub's `hvc #0`. Unload restores `hyp_stub_vectors`.
+  - **Hypercalls from the host:**
+    - `HYP_RUN(vcpu_ctx_pa)`: save host EL1 state, load guest state,
+      enter the guest, and on the next trap save the guest, restore the
+      host and return an exit code plus ESR/FAR/HPFAR.
+    - `HYP_TLBI_VMID(vmid, ipa)` and `HYP_TLBI_ALL(vmid)`: stage-2
+      invalidation. EL1 can't issue `TLBI IPAS2E1IS`.
+    - `HYP_READ_ICH`: read GIC virtualization state, if GICH isn't mapped
+      at EL1.
+    - `HYP_RESET`: reinstall the stub on unload.
+  - **Its own address space:** EL2 has one translation regime (TTBR0_EL2,
+    48-bit, no ASIDs). The module builds EL2 page tables that map only:
+    - the hyp text, in its own linker section `.hyp.text`, read-only and
+      executable;
+    - hyp data;
+    - a per-CPU EL2 stack and per-CPU host-context save area;
+    - per-vCPU context pages, allocated from a hyp-mapped pool;
+    - the GICH page (device memory).
+
+    EL2 virtual address = kernel virtual address with the top 16 bits
+    cleared (the "kern_hyp_va" idea from Linux and FreeBSD), so the same
+    pointers work after one mask. EL2 runs with MMU and caches on.
+    Running with MMU off would make every access Device-nGnRnE and break
+    coherency with the host's cached writes.
+- **Why nVHE, not a "host at EL2" design:** the A72 has no VHE, so the
+  host kernel can't run at EL2 without rewriting every EL1 system register
+  access. nVHE keeps the kernel unchanged except for the timer (P0).
+
+### 3.2 World switch (EL2, HYP_RUN)
+- **Save host:**
+  - EL1 sysregs the guest will clobber: SCTLR, TTBR0/1, TCR, MAIR, AMAIR,
+    CONTEXTIDR, TPIDR_EL0/EL1, TPIDRRO_EL0, VBAR, ESR, FAR, AFSR0/1,
+    PAR, CPACR, SP_EL0/EL1, ELR_EL1, SPSR_EL1, CSSELR, CNTKCTL, MDSCR;
+  - x19–x30 and sp.
+- **FP/SIMD:** saved eagerly by the EL1 side before `HYP_RUN`, using the
+  kernel's existing `fpu` save helpers. Lazy switching is a later
+  optimisation.
+- **Load guest:**
+  - the same sysregs plus x0–x30, PC (ELR_EL2), PSTATE (SPSR_EL2);
+  - VTTBR_EL2 = VMID<<48 | stage-2 root;
+  - VTCR_EL2;
+  - HCR_EL2 = VM | SWIO | PTW | FMO | IMO | AMO | TSC | TWI | TWE | TSW |
+    TAC | TIDCP | TACR | (VI/VF/VSE, which EL1 sets for injection) | RW;
+  - CPTR_EL2 (no FP trap, since we switch FP eagerly);
+  - MDCR_EL2: trap PMU (TPM, TPMCR) and debug (TDE, TDA, TDOSA, TDRA);
+  - CNTHCTL_EL2: EL1PCEN=0 and EL1PCTEN=1, so the guest can read the
+    physical counter but not program the host's physical timer;
+  - CNTVOFF_EL2 = the per-VM offset;
+  - the guest's CNTV_CVAL/CTL;
+  - VPIDR/VMPIDR (the guest MPIDR is the vCPU index in Aff0).
+- **Return:** `eret` to guest EL1.
+- **Exit:** the EL2 vector saves guest state into the vCPU context, reads
+  ESR_EL2, FAR_EL2 and HPFAR_EL2, restores the host and `eret`s back to
+  EL1 just after the `hvc`.
+- **Host interrupts while the guest runs:** IMO=1 routes physical IRQs to
+  EL2, so a host interrupt causes an exit with `EXIT_IRQ`. EL1 then
+  unmasks, lets the interrupt run and loops. That also covers host
+  preemption: the host tick (CNTP, after P0) always gets through.
+- **Errata:**
+  - **Cortex-A72 1319367** ("speculative AT may use an out-of-context
+    regime"): order the switch the way Linux's `ARM64_WORKAROUND_SPECULATIVE_AT`
+    does. Set the guest's SCTLR/TCR last, with EPDx set while switching.
+  - Check the A72 r0p3 erratum list against Linux's
+    `arch/arm64/Kconfig` before P1. This is a hardware fact, so taking it
+    from Linux or FreeBSD is fine.
+
+### 3.3 Guest memory: stage 2 through the pmap
+NVMM already models guest RAM as a `vmspace`, and QEMU maps its buffers
+into it with `NVMM_IOC_HVA_MAP` / `GPA_MAP`. Faults go through
+`vm_fault()`. The arm64 work is a stage-2 pmap flavour, mirroring
+`pmap_ept_transform` on x86:
+- **`pmap_stage2_transform(pmap, flags)`:** marks the pmap STAGE2 and
+  allocates a concatenated level-1 root for a 40-bit IPA. It doesn't use
+  ASIDs; the VMID lives in the NVMM machine.
+- **PTE encoding:**
+  - S2AP (bits 7:6) instead of AP/nG/UXN;
+  - MemAttr (bits 5:2) directly: Normal WB 0b1111 for RAM, Device-nGnRE
+    0b0001;
+  - XN (bit 54) from `VM_PROT_EXECUTE`.
+  - Every stage-1-only path in `pmap.c` (`pmap_enter`, `pmap_remove`,
+    `pmap_protect`, `pmap_clear_modify`, `pmap_ts_referenced`,
+    `pmap_extract`) needs a STAGE2 branch.
+  - Accessed and dirty tracking uses AF (bit 10) and DBM. The A72 has no
+    hardware DBM, so dirty tracking goes through write-protect faults,
+    the same as stage 1 today.
+- **TLB invalidation:** a STAGE2 pmap can't use `TLBI VAE1IS`. Every
+  change to a stage-2 mapping calls the backend's invalidation hook:
+  `HYP_TLBI_VMID(vmid, ipa)` → `TLBI IPAS2E1IS` + `DSB ISH` + `TLBI
+  VMALLE1IS`. Linux does the last step too, because stage-1 entries
+  cached from stage-2 walks may be stale.
+  - A generation counter (`pm_invgen`, like x86) lets `vcpu_run` skip
+    flushing when nothing changed.
+- **Cache maintenance** (no FEAT_FWB on ARMv8.0):
+  - Before a page first becomes visible to a guest, clean it to PoC
+    (`DC CVAC` range). The guest may run with stage-1 caches off (edk2 and
+    early Linux), and would otherwise read stale RAM.
+  - On the first executable mapping, invalidate the icache to PoU
+    (`IC IALLUIS`, or by range).
+  - KVM and FreeBSD vmm do the same.
+- **Set/way cache ops:** trapped (HCR.TSW). Emulate them as clean and
+  invalidate of the whole VM's memory, by VA through the host mapping, the
+  way KVM does. edk2 uses them.
+- **VMIDs:** 8 bits (VTCR.VS=0). Allocate per machine with a generation
+  scheme, and flush all on rollover. With at most a handful of VMs
+  rollover never happens in practice, but the code handles it.
+- **vCPU migration between physical CPUs:** a host thread may move. If a
+  vCPU runs on a different physical CPU from last time, invalidate that
+  VMID's stage-1 entries locally before entering (Linux's
+  `last_vcpu_ran`), because the guest's non-broadcast TLBIs only hit the
+  old CPU.
+
+### 3.4 Exits
+EL1 decodes ESR_EL2.EC:
+
+| EC | Cause | Handling |
+|---|---|---|
+| 0x24 | Data abort from lower EL, stage-2 fault (HPFAR = IPA) | RAM IPA: `os_vmspace_fault()` and retry (MI code). Else MMIO: with ISV=1, decode SAS/SRT/WnR/SSE/SF from ESR and return `NVMM_VCPU_EXIT_MEMORY` to userland. ISV=0 (ldp/stp to MMIO): exit with `INVALID`; Linux doesn't do that to MMIO. |
+| 0x20 | Instruction abort, stage 2 | Fault in; executing from MMIO is invalid. |
+| 0x01 | WFI/WFE | WFI: `NVMM_VCPU_EXIT_HALTED` unless an IRQ is pending. WFE: yield and retry. |
+| 0x16 | HVC | SMCCC/PSCI: `NVMM_VCPU_EXIT_HVC` to QEMU, which already implements PSCI (`arm_handle_psci_call`) for hvf/kvm. Spectre `SMCCC_ARCH_WORKAROUND_*` queries answer NOT_SUPPORTED in the kernel. |
+| 0x17 | SMC (trapped by TSC) | Same as HVC. |
+| 0x18 | MSR/MRS trap (TACR, TIDCP, PMU, debug) | Emulate in the kernel: PMU absent, debug registers RAZ/WI, ACTLR RAZ/WI. Anything else goes to userland as `EXIT_SYSREG`. |
+| IRQ vector | Host interrupt | `EXIT_IRQ`, handled in the kernel and loops. |
+| 0x2f | SError | Inject a virtual SError (VSE), or kill the VM; log it. |
+
+The **ioctl ABI** adds `sys/dev/virtual/nvmm/aarch64/nvmm_aarch64.h`:
+- `struct nvmm_aarch64_state`: GPRs, PC, PSTATE, SP_EL0/EL1, the EL1
+  sysreg set, FP/SIMD, and timer CVAL/CTL;
+- exit reasons and `struct nvmm_vcpu_event` (IRQ, FIQ, SError);
+- machine config for `NVMM_MACH_CONF_AARCH64_GIC` and the vtimer offset.
+
+`nvmm.h` includes it under `__aarch64__`, as it does for x86.
+
+### 3.5 Interrupts and timer, in two stages
+**Stage A, simple (P3/P4).** Use QEMU's userland GICv2 (`-M
+virt,gic-version=2`; the arm_gic device model):
+- Guest accesses to the GICD and GICC MMIO regions trap as stage-2 data
+  aborts → `EXIT_MEMORY` → QEMU's GIC model.
+- QEMU raises the vCPU's IRQ line → `NVMM_IOC_VCPU_INJECT` → HCR_EL2.VI.
+  The guest takes a virtual IRQ and reads GICC_IAR (MMIO, trapped).
+- **Virtual timer:**
+  - The guest owns CNTV (CNTVOFF per VM). The host can't receive PPI 27
+    (16+11) for the guest while the guest isn't running.
+  - On exit, EL1 checks the guest's CNTV_CTL ISTATUS and raises the
+    timer PPI in QEMU's GIC, as hvf does: `hvf_sync_vtimer` + vtimer
+    masking.
+  - While the vCPU is halted in WFI, a host callout set for the guest's
+    CVAL wakes the vCPU thread.
+
+This is slow on interrupt-heavy work, since every IAR/EOI is an exit. It
+is still far faster than TCG, and needs no in-kernel GIC.
+
+**Stage B, fast (P5).** Hardware virtual CPU interface:
+- Map GICV (0xff846000) into the guest at the virt machine's GICC address
+  with Device stage-2 attributes. The guest's GICC accesses then go to
+  hardware and never trap.
+- Keep pending virtual interrupts in GICH_LR0–3, with an overflow queue
+  in the kernel and the maintenance interrupt (PPI 9) to refill.
+- Save and restore GICH_HCR/VMCR/APR/LRs on each switch.
+- The distributor (GICD) stays emulated, either in the kernel (a small
+  GICv2 distributor: about 600 lines, priority and target routing only)
+  or in QEMU at first.
+- The vtimer is injected in the kernel through a list register when the
+  host takes PPI 27 while the guest runs, with CNTV masked until the
+  guest EOIs.
+- QEMU switches from `arm_gic` to a new `kvm-arm-gic`-like stub device
+  (`nvmm-arm-gic`) that forwards irq lines into the kernel.
+
+Measure Stage A first. If the Forgejo install target is met, Stage B can
+wait.
+
+### 3.6 Userland
+- **`lib/libnvmm`:**
+  - `libnvmm_aarch64.c` (small): `nvmm_vcpu_getstate`/`setstate` for the
+    aarch64 state, and MMIO assists.
+  - With ISV=1 the access is fully described by ESR, so there's no
+    instruction emulator. That's the largest x86 file, and we don't need
+    it.
+- **QEMU** (new patches `00xx-nvmm-aarch64-*` in `tools/ports/qemu-pi/patches`):
+  - `meson.build`: allow nvmm for `aarch64-softmmu` on DragonFly, keeping
+    x86 as before.
+  - `accel/nvmm` (generic accel registration), shared with i386 where
+    possible.
+  - `target/arm/nvmm/nvmm.c`, modelled on `target/arm/hvf/hvf.c`:
+    - vCPU init: MPIDR, `-cpu host` = cortex-a72 ID registers;
+    - the run loop and exit dispatch (MMIO → `address_space_rw`, HVC →
+      `arm_handle_psci_call`);
+    - IRQ/FIQ lines → inject;
+    - vtimer sync;
+    - state get/set for the gdbstub and reset.
+  - `hw/arm/virt.c`: allow `-accel nvmm` with `gic-version=2`.
+- **FlyNAS** (`flynas-helper.c`, aarch64 branch):
+  - If `/dev/nvmm` exists: `kldload nvmm`, `-accel nvmm -cpu host -M
+    virt,gic-version=2`.
+  - Otherwise: the current TCG argv.
+  - `vmhost.lua` reports `accel = nvmm` and `emulated = false`; the UI
+    label goes away.
+
+## 4. Phases and exit tests
+
+Each phase is developed and tested on QEMU `virt,virtualization=on`
+(nested TCG, `bin/arm-vm`) first, then on the Pi.
+
+| Phase | Work | Exit test |
+|---|---|---|
+| **P0 prerequisites** | gtimer: if every CPU booted at EL2, use the EL1 physical timer (CNTP, PPI 14) for the host. Else keep CNTV and disable NVMM. Record per-CPU boot EL. `hw.nvmm` capability probe: boot EL, PARange, VMID bits, GICH present in FDT + GICH_VTR list-register count. | Kernel boots on the Pi and `virt` with the host on CNTP; `sleeplat` and callout tests unchanged; the RAID6 suite passes; x86 untouched. |
+| **P1 EL2 runtime** | EL2 page tables, hyp vectors loaded via the stub on all CPUs, `HYP_RUN` world switch, a test ioctl that runs a 10-instruction guest blob (identity stage 2, MMU off) ending in HVC. Module load and unload reinstall the stub. | `nvmmtest hello` returns the HVC immediate and the guest's register values on every CPU; 10⁶ enter/exit round trips (cost per exit, target < 2 µs); 1000 load/unload cycles. |
+| **P2 stage 2** | `pmap_stage2_transform`, STAGE2 PTEs, invalidation through HYP_TLBI, cache clean on first map, VMID allocator, migration flush. NVMM MI memory ioctls hooked up. | Guest blob with stage-1 MMU on touches 1 GB of guest RAM; host sees the pattern; host remaps and unmaps under the guest (munmap, fork, swap pressure) with no stale reads; `vm_fault` paths under `INVARIANTS`. |
+| **P3 exits and IRQs** | Exit decoding table §3.4, PMU/debug/set-way/ACTLR emulation, VI injection, vtimer handling, WFI halt and wakeup, `libnvmm_aarch64`. | Bare-metal test guest (a few hundred lines, in `tools/nvmm-test/`): MMIO round trip, PSCI exit, WFI + timer wakeup at 1 kHz for 60 s with no drift, set/way loop. |
+| **P4 QEMU accel** | `target/arm/nvmm`, meson, virt glue, Stage-A GIC. | edk2 → Alpine aarch64 boots to ssh on `-accel nvmm -smp 1..4`; 20 boots each, no hangs; `docs/qemu.md` T3–T7 rerun with NVMM, recording the speedup over TCG. |
+| **P5 vGIC (if needed)** | §3.5 Stage B. | Same as P4, with interrupt-heavy work (network T6, disk T5) improving; LR overflow tested with 64 IRQ sources. |
+| **P6 FlyNAS** | Helper/argv, `vmhost.lua`, UI label, install.sh `kldload` at boot (`nvmm_load` only on aarch64 with EL2). | `test-pi-vms.mjs`: Forgejo install → first 200 under 5 min; stop/start/delete; x86 `run-all.sh` 7/7. |
+| **P7 soak** | 12 h with 2 app VMs, kill -9 QEMU during heavy I/O, host memory pressure, 500 VM create/destroy cycles. | No host panic or hang, no guest corruption (sha256 of data written in guests). |
+
+Effort: P0 2–3 days, P1 1 week, P2 1–2 weeks, P3 1 week, P4 1 week, P5
+1–2 weeks, P6 2–3 days, P7 ongoing. That is about 6–8 weeks of focused
+work. P2 and P1 carry most of the risk.
+
+## 5. Risks
+
+| Risk | Effect | Mitigation |
+|---|---|---|
+| EL2 exception or hang | Pi freezes with no DDB (DDB runs at EL1). The watchdog, if armed, reboots into the same kernel. | Develop on `virt` first. Keep a minimal EL2 panic path that writes ESR_EL2/ELR_EL2/FAR_EL2 to the PL011 directly. Never autoload nvmm on the Pi until P7. `kernel8-good.img` fallback. Serial capture always on (`startserial.sh`). |
+| Secondary CPUs entered at EL1 (armstub variant) | No hypervisor on those CPUs | P0 checks; NVMM refuses to attach if any CPU lacks EL2. |
+| Stale TLB or cache after stage-2 changes | Silent guest memory corruption | Invalidate conservatively (VMALLE1IS too), clean to PoC on first map, P2 and P7 corruption tests with sha256. |
+| Host timer move to CNTP breaks timekeeping | Host clock problems | P0 runs `sleeplat`, `kern.timecounter` checks and the RAID6 suite before anything else builds on it. |
+| A72 errata (1319367 and others) | Rare TLB corruption | Follow Linux's workaround sequences; list the r0p3 errata in P1. |
+| GICv2 virtualization quirks on the GIC-400 (LR count, maintenance IRQ routing on the BCM2711) | Lost or duplicated guest IRQs | Stage A avoids the vGIC entirely; Stage B only after A works. |
+| QEMU arm accel assumptions (it expects KVM or HVF) | QEMU build or run problems | Model closely on `hvf.c`, which has the same userland-GIC structure. |
+| VM memory pinned or wired by the pmap | Host memory pressure | Stage-2 pages are normal pageable VM pages through `vm_fault`, like x86 NVMM. Test under memory pressure in P2. |
+
+## 6. Rules for agents (same machinery as docs/qemu.md §6–7)
+
+- **Locks:** `tools/locks/{host-build,pi,h2dev}.lock` as in qemu.md §7.
+  `bin/arm-qemu` and `bin/arm-kbuild` take the host lock themselves where
+  noted; don't wrap them twice.
+- **Kernels:** only the coordinator builds and deploys kernels to the Pi,
+  loads `nvmm.ko` on the Pi for the first time in each phase, and
+  reboots it.
+  - Agents develop on `bin/arm-vm` (virt, virtualization=on) and hand over
+    a tested module or kernel patch.
+- **First Pi load of each new EL2 build:** with serial capture running,
+  the watchdog armed, and a known-good kernel ready.
+- **x86:** any MI NVMM or `pmap.h` change is built and boot-tested on
+  h2dev (`bin/arm-x86build`). FlyNAS x86 VMs (q35/NVMM) must still pass
+  `run-all.sh`.
+- **Shared code:** FreeBSD's `sys/arm64/vmm` and Linux's `arch/arm64/kvm`
+  are references for hardware facts only: register sequences, errata,
+  GIC LR formats. Locking, SMP, VM and driver structure follow DragonFly
+  and NVMM idioms (memory: dfly-values-over-fbsd).
+
+## 7. Progress
+
+(none yet)
