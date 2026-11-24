@@ -1746,6 +1746,12 @@
     let fwdInputs = { host: '', guest: '' };   // focus 24, 25
 
     let vmList = [];
+    // GET /api/vms|apps "host": QEMU present? emulated (arm64 TCG)?
+    let vmHost = { available: true, emulated: false };
+    function syncVmHost() {
+        instance.exports.SetVmHost(vmHost.available === false ? 0 : 1,
+            vmHost.emulated ? 1 : 0);
+    }
     // focus indices 18..21 (see VmsCard in main.c)
     let vmInputs = { name: '', cpus: '', ram: '', disk: '' };
     let vmError = '', vmInfo = '';
@@ -1783,6 +1789,7 @@
         const err = write(vmError), info = write(vmInfo);
         instance.exports.SetVmMsg(err.off, err.len, info.off, info.len);
         instance.exports.SetVmnet(vmnetEnabled ? 1 : 0);
+        syncVmHost();
     }
 
     function toggleVmnet() {
@@ -1795,6 +1802,7 @@
             const [vms, vmnet] = await Promise.all([
                 getJSON('/api/vms'), getJSON('/api/network/vmnet')]);
             vmList = Array.isArray(vms.vms) ? vms.vms : [];
+            if (vms.host) vmHost = vms.host;
             vmnetEnabled = !!vmnet.enabled;
             if (vmSelected && !vmList.some(v => v.id === vmSelected)) {
                 vmSelected = 0; vmForwards = [];
@@ -2030,12 +2038,14 @@
         instance.exports.SetAppInputs(n.off, n.len, ip.off, ip.len);
         const err = write(appError), info = write(appInfo);
         instance.exports.SetAppMsg(err.off, err.len, info.off, info.len);
+        syncVmHost();
     }
 
     async function loadApps() {
         try {
             const data = await getJSON('/api/apps');
             appList = Array.isArray(data.apps) ? data.apps : [];
+            if (data.host) vmHost = data.host;
         } catch (err) {
             appError = 'load failed: ' + err;
         }

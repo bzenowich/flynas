@@ -2,6 +2,7 @@ local json = require("util.json")
 local db = require("util.db")
 local exec = require("util.exec")
 local vmnet = require("util.vmnet")
+local vmhost = require("util.vmhost")
 local oidc = require("api.oidc")
 local cloudinit = require("util.cloudinit")
 
@@ -65,7 +66,7 @@ function _M.list()
         "default_disk_gb, monitor_type, monitor_port, monitor_path " ..
         "FROM app_templates ORDER BY name") or {}
     conn:close()
-    json.response({ apps = apps })
+    json.response({ apps = apps, host = vmhost.info() })
 end
 
 -- POST /api/apps/:id/install
@@ -74,6 +75,7 @@ end
 -- auto-monitor pointed at the app (linked via vms.monitor_id so the
 -- VM delete cascades it).
 function _M.install(id, body)
+    if not vmhost.require_qemu() then return end
     if not body or not valid_name(body.name) then
         json.response({ error = "valid VM name required (^[a-z_][a-z0-9_-]*$)" }, 400)
         return

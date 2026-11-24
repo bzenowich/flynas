@@ -952,6 +952,16 @@ CLAY_WASM_EXPORT("SetVmnet") void SetVmnet(bool e) {
     vmnetEnabled = e;
 }
 
+// VM host capability, from GET /api/vms (and /api/apps) "host": QEMU
+// missing → VMs unavailable; arm64 runs guests under TCG → "emulated (slow)".
+static bool vmHostAvailable = true;
+static bool vmHostEmulated = false;
+
+CLAY_WASM_EXPORT("SetVmHost") void SetVmHost(bool available, bool emulated) {
+    vmHostAvailable = available;
+    vmHostEmulated = emulated;
+}
+
 CLAY_WASM_EXPORT("ClearVms") void ClearVms(void) {
     vmRowCount = 0;
     vmPendingDelete = 0;
@@ -2341,6 +2351,16 @@ static bool cs_eq(Clay_String s, const char *lit) {
     return true;
 }
 
+// Small note next to a card title: why VMs are slow or unavailable here.
+void VmHostNote(void) {
+    if (!vmHostAvailable)
+        CLAY_TEXT(CLAY_STRING("unavailable: QEMU not installed"), CLAY_TEXT_CONFIG({
+            .fontId = FONT_ID_BODY, .fontSize = 14, .textColor = COLOR_WARN }));
+    else if (vmHostEmulated)
+        CLAY_TEXT(CLAY_STRING("emulated (slow)"), CLAY_TEXT_CONFIG({
+            .fontId = FONT_ID_BODY, .fontSize = 14, .textColor = COLOR_WARN }));
+}
+
 Clay_Color VmStatusColor(Clay_String s) {
     if (cs_eq(s, "running")) return COLOR_GOOD;
     if (cs_eq(s, "suspended")) return COLOR_WARN;
@@ -2355,6 +2375,7 @@ void VmsCard(void) {
             .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
         } }) {
             CardTitle(CLAY_STRING("Virtual machines"));
+            VmHostNote();
             CLAY_AUTO_ID({ .layout = { .sizing = { .width = CLAY_SIZING_GROW(0) } } }) {}
             CLAY_TEXT(CLAY_STRING("NAT network"), CLAY_TEXT_CONFIG({
                 .fontId = FONT_ID_BODY, .fontSize = 14, .textColor = COLOR_MUTED }));
@@ -2507,7 +2528,13 @@ void VmsPage(void) {
 // ---------------------------------------------------------------
 void AppsCard(void) {
     CARD("AppsCard") {
-        CardTitle(CLAY_STRING("App catalog"));
+        CLAY(CLAY_ID("AppHead"), { .layout = {
+            .childGap = 10,
+            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+        } }) {
+            CardTitle(CLAY_STRING("App catalog"));
+            VmHostNote();
+        }
         // Shared install target: VM name + optional static IP
         CLAY(CLAY_ID("AppInstallRow"), { .layout = {
             .sizing = { .width = CLAY_SIZING_GROW(0) },

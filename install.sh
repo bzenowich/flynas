@@ -5,9 +5,14 @@
 #
 # Optional:
 #   FLYNAS_ALPINE_IMAGE=/path/to/alpine.qcow2  install the app-VM base image
+#       (x86_64: the no_timer_check-patched nocloud image; aarch64: Alpine's
+#       nocloud aarch64 UEFI cloud-init image, used as is)
 #   FLYNAS_RUNTIME=/path/flynas-runtime-aarch64.tgz
 #       install a prebuilt web stack + helper instead of pkg + cc: the
 #       Raspberry Pi, which has neither (built by bin/arm-flynas-runtime)
+#   FLYNAS_QEMU=/path/qemu-aarch64-dragonfly.tgz
+#       install a prebuilt QEMU (built by bin/arm-qemu); on aarch64 this is
+#       what enables app VMs (TCG emulation, no NVMM)
 #
 # What this leaves behind: OpenResty serving the UI/API over TLS, the setuid
 # helper, the guest-VM plumbing (NVMM, dnsmasq, pf, seed/image dirs), and the
@@ -40,14 +45,30 @@ if [ "$(uname -s)" != "DragonFly" ]; then
     exit 1
 fi
 
-# App VMs need NVMM (x86_64 only); elsewhere FlyNAS is storage-only.
-HAVE_VMS=no
-[ "$(uname -p)" = "x86_64" ] && HAVE_VMS=yes
+# App VMs need QEMU. x86_64 gets it from pkg and runs guests under NVMM;
+# aarch64 (the Pi) has no pkg and no NVMM, so VMs are on only when a QEMU is
+# supplied (FLYNAS_QEMU) or already installed, and run under TCG. Without
+# QEMU FlyNAS is storage-only.
+ARCH="$(uname -p)"
 RUNTIME="${FLYNAS_RUNTIME:-}"
 if [ -n "$RUNTIME" ] && [ ! -f "$RUNTIME" ]; then
     echo "Error: FLYNAS_RUNTIME=$RUNTIME not found" >&2
     exit 1
 fi
+QEMU_TGZ="${FLYNAS_QEMU:-}"
+if [ -n "$QEMU_TGZ" ] && [ ! -f "$QEMU_TGZ" ]; then
+    echo "Error: FLYNAS_QEMU=$QEMU_TGZ not found" >&2
+    exit 1
+fi
+HAVE_VMS=no
+case "$ARCH" in
+x86_64)
+    HAVE_VMS=yes ;;
+aarch64)
+    if [ -n "$QEMU_TGZ" ] || [ -x /usr/local/bin/qemu-system-aarch64 ]; then
+        HAVE_VMS=yes
+    fi ;;
+esac
 
 if [ ! -d "$OVERLAY_DIR" ]; then
     echo "Error: no overlay/ next to install.sh (run from a checkout)" >&2
@@ -76,13 +97,28 @@ else
         openresty git sqlite3 lua51-cjson libargon2
 fi
 
+if [ -n "$QEMU_TGZ" ]; then
+    # qemu-system-*, qemu-img, edk2 firmware, its glib/pixman/slirp libs
+    step "Installing prebuilt QEMU $(basename "$QEMU_TGZ")"
+    tar -xzpf "$QEMU_TGZ" -C /
+    ldconfig -m /usr/local/lib
+fi
+
 for cmd in /usr/local/bin/openresty /usr/local/bin/sqlite3; do
     [ -x "$cmd" ] || warn "$cmd missing after install"
 done
-if [ "$HAVE_VMS" = yes ]; then
+if [ "$HAVE_VMS" = yes ] && [ "$ARCH" = x86_64 ]; then
     for cmd in /usr/local/bin/mkisofs /usr/local/sbin/dnsmasq \
                /usr/local/bin/qemu-system-x86_64; do
         [ -x "$cmd" ] || warn "$cmd missing after package install"
+    done
+elif [ "$HAVE_VMS" = yes ]; then
+    # dnsmasq comes with the runtime tarball; seed ISOs use base makefs
+    for cmd in /usr/local/sbin/dnsmasq /usr/local/bin/qemu-system-aarch64 \
+               /usr/local/bin/qemu-img /usr/sbin/makefs \
+               /usr/local/share/qemu/edk2-aarch64-code.fd \
+               /usr/local/share/qemu/edk2-arm-vars.fd; do
+        [ -e "$cmd" ] || warn "$cmd missing; app VMs will not work"
     done
 fi
 
@@ -184,6 +220,7 @@ chmod 644 "${FLYNAS_DIR}/oidc_pub.pem"
 
 if [ "$HAVE_VMS" = yes ]; then
 
+if [ "$ARCH" = x86_64 ]; then
 # --- NVMM (hardware virtualisation for app VMs) ---
 #
 # Without this every app VM silently falls back to emulation and a guest that
@@ -194,6 +231,10 @@ if ! grep -q '^nvmm_load' /boot/loader.conf 2>/dev/null; then
 fi
 kldstat -q -m nvmm 2>/dev/null || kldload nvmm 2>/dev/null \
     || warn "could not load nvmm now; it will load at the next boot"
+else
+    # no NVMM backend on arm64 yet: the helper runs guests under TCG
+    step "App VMs run emulated on $ARCH (QEMU TCG, no NVMM)"
+fi
 
 # --- Guest network prerequisites ---
 #
@@ -211,7 +252,9 @@ done
 
 # --- App-VM base image ---
 #
-# Alpine's stock cloud image flakily kernel-panics under NVMM ("IO-APIC +
+# The image's architecture must match the host's QEMU: on aarch64 it is
+# Alpine's nocloud aarch64 UEFI cloud-init qcow2, used unmodified (the helper
+# boots it with edk2 pflash firmware). On x86_64, Alpine's stock cloud image flakily kernel-panics under NVMM ("IO-APIC +
 # timer doesn't work"), so the copy used here must have `no_timer_check` in
 # its extlinux cmdline. Patching it means writing ext4, which DragonFly
 # cannot do — it is prepared on a Linux host with `debugfs -w` (see
@@ -224,14 +267,19 @@ if [ -n "${FLYNAS_ALPINE_IMAGE:-}" ] && [ -f "$FLYNAS_ALPINE_IMAGE" ]; then
     chmod 644 "$ALPINE_DEST"
     echo "    installed from $FLYNAS_ALPINE_IMAGE"
 fi
-if [ ! -f "$ALPINE_DEST" ]; then
+if [ ! -f "$ALPINE_DEST" ] && [ "$ARCH" = x86_64 ]; then
     warn "no ${ALPINE_DEST} — apps cannot be provisioned until one is supplied"
     warn "  (Alpine nocloud qcow2, patched with no_timer_check; then re-run"
+    warn "   with FLYNAS_ALPINE_IMAGE=/path/to/alpine.qcow2)"
+elif [ ! -f "$ALPINE_DEST" ]; then
+    warn "no ${ALPINE_DEST} — apps cannot be provisioned until one is supplied"
+    warn "  (Alpine nocloud aarch64 UEFI cloud-init qcow2; then re-run"
     warn "   with FLYNAS_ALPINE_IMAGE=/path/to/alpine.qcow2)"
 fi
 
 else
-    step "Skipping app-VM setup (no NVMM on $(uname -p); storage-only)"
+    step "Skipping app-VM setup (no QEMU on $ARCH; storage-only;"
+    step "  on aarch64 supply FLYNAS_QEMU=/path/qemu-aarch64-dragonfly.tgz)"
 fi
 
 # --- Cron ---

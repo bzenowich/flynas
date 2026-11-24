@@ -3,6 +3,7 @@ local db = require("util.db")
 local exec = require("util.exec")
 local qmp = require("util.qmp")
 local vmnet = require("util.vmnet")
+local vmhost = require("util.vmhost")
 
 local DB_PATH = "/usr/local/flynas/flynas.db"
 local RUN_DIR = "/var/run/flynas"
@@ -50,7 +51,9 @@ function _M.list()
         vm.status = live_status(vm)
     end
     conn:close()
-    json.response({ vms = vms })
+    -- host: { available, arch, accel, emulated } — the UI labels VMs
+    -- "emulated (slow)" on arm64 (TCG) and says so when QEMU is missing.
+    json.response({ vms = vms, host = vmhost.info() })
 end
 
 -- GET /api/vms/:id
@@ -68,6 +71,7 @@ end
 
 -- POST /api/vms  { name, cpus, ram_mb, disk_gb, volume?, iso_path? }
 function _M.create(body)
+    if not vmhost.require_qemu() then return end
     if not body or not valid_name(body.name) then
         json.response({ error = "valid name required (^[a-z_][a-z0-9_-]*$)" }, 400)
         return
@@ -163,6 +167,7 @@ end
 
 -- POST /api/vms/:id/start
 function _M.start(id)
+    if not vmhost.require_qemu() then return end
     local conn = open_db()
     local vm = conn:query_one("SELECT * FROM vms WHERE id = ?", id)
     if not vm then

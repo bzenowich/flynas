@@ -9,9 +9,11 @@ write_files:
       #!/bin/sh
       # Provision Forgejo + register the FlyNAS OIDC login source. All output
       # goes to the serial console (this image's /dev/console is the
-      # framebuffer, not ttyS0 — write ttyS0 explicitly).
+      # framebuffer, not the serial port — write it explicitly).
       set -eu
-      log() { echo "===FLYNAS-APP: $*" > /dev/ttyS0; }
+      # Serial console: ttyS0 on x86 (q35), ttyAMA0 (PL011) on aarch64 virt.
+      CON=/dev/ttyS0; [ -c /dev/ttyAMA0 ] && CON=/dev/ttyAMA0
+      log() { echo "===FLYNAS-APP: $*" > $CON; }
 
       log "installing docker"
       # iptables is required for Docker's -p port publishing (DNAT); minimal
@@ -61,4 +63,4 @@ write_files:
 
       log "provisioning DONE"
 runcmd:
-  - [ sh, -c, "/root/provision-app.sh > /dev/ttyS0 2>&1 || echo '===FLYNAS-APP: provision-app.sh errored' > /dev/ttyS0" ]
+  - [ sh, -c, "c=/dev/ttyS0; [ -c /dev/ttyAMA0 ] && c=/dev/ttyAMA0; /root/provision-app.sh > $c 2>&1 || echo '===FLYNAS-APP: provision-app.sh errored' > $c" ]

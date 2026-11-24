@@ -1185,11 +1185,23 @@ static int do_ntp(const char *server)
     return 0;
 }
 
-/* ---- Virtual machines (QEMU + NVMM) -------------------------- */
+/* ---- Virtual machines (QEMU + NVMM, or TCG on arm64) --------- */
 
+/* The helper is compiled per architecture (cc on x86_64, cross-built for
+ * the Pi by bin/arm-flynas-runtime), so the QEMU flavour is chosen at
+ * compile time: x86_64 runs q35 guests under NVMM; aarch64 has no NVMM
+ * backend yet and runs `virt` guests under TCG (pure emulation, slow) with
+ * edk2 UEFI firmware in pflash. See docs/qemu.md T8. */
+#if defined(__aarch64__)
+#define QEMU_CMD "/usr/local/bin/qemu-system-aarch64"
+#define QEMU_EFI_CODE "/usr/local/share/qemu/edk2-aarch64-code.fd"
+#define QEMU_EFI_VARS "/usr/local/share/qemu/edk2-arm-vars.fd"
+#else
 #define QEMU_CMD "/usr/local/bin/qemu-system-x86_64"
+#endif
 #define QEMU_IMG_CMD "/usr/local/bin/qemu-img"
 #define MKISOFS_CMD "/usr/local/bin/mkisofs"
+#define MAKEFS_CMD "/usr/sbin/makefs"     /* base system; seed ISOs without cdrtools */
 #define KLDLOAD_CMD "/sbin/kldload"
 #define IFCONFIG_CMD "/sbin/ifconfig"
 #define VM_RUN_DIR "/var/run/flynas"
@@ -1325,6 +1337,57 @@ static void vm_paths(const char *name, char *sock, char *serial, char *pid,
     snprintf(pid, size, "%s/vm-%s.pid", VM_RUN_DIR, name);
 }
 
+/* Per-VM UEFI variable store, next to the disk image: <dir>/<name>.efivars.
+ * <image> is an already-validated image path for <name>. Used on aarch64
+ * (pflash unit 1); vmdelete removes it on every arch. */
+static void vm_efivars_path(const char *image, const char *name,
+                            char *buf, size_t size)
+{
+    const char *slash = strrchr(image, '/');
+    int dirlen = slash ? (int)(slash - image) : 0;
+    snprintf(buf, size, "%.*s/%s.efivars", dirlen, image, name);
+}
+
+#if defined(__aarch64__)
+/* Create the per-VM vars file from the edk2 template on first start; keep
+ * an existing one (it holds the guest's boot entries). Refuses anything but
+ * a regular file and never follows a symlink. */
+static void vm_efivars_init(const char *vars)
+{
+    struct stat st;
+    char buf[65536];
+    ssize_t r;
+    int in, out;
+
+    if (lstat(vars, &st) == 0) {
+        if (!S_ISREG(st.st_mode))
+            die("efivars is not a regular file");
+        return;
+    }
+    in = open(QEMU_EFI_VARS, O_RDONLY);
+    if (in < 0)
+        die("no UEFI vars template (" QEMU_EFI_VARS ")");
+    out = open(vars, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (out < 0) {
+        close(in);
+        die("cannot create efivars file");
+    }
+    while ((r = read(in, buf, sizeof(buf))) > 0) {
+        if (write(out, buf, (size_t)r) != r) {
+            r = -1;
+            break;
+        }
+    }
+    close(in);
+    if (r < 0 || fsync(out) != 0) {
+        close(out);
+        unlink(vars);
+        die("failed to copy UEFI vars template");
+    }
+    close(out);
+}
+#endif
+
 /* vmcreate <name> <gb> <volume|-> [base|-]: allocate a VM disk image.
  * base == "-" → a plain raw image (empty disk, e.g. ISO-installed VMs).
  * base == a filename under VM_IMAGES_DIR → a copy-on-write qcow2 overlay
@@ -1450,10 +1513,21 @@ static int do_vmseed(const char *name, const char *hostname)
 
     snprintf(iso, sizeof(iso), "%s/%s.iso", VM_SEED_DIR, name);
     unlink(iso);
-    char *args[] = { "mkisofs", "-quiet", "-output", iso,
-        "-volid", "cidata", "-joliet", "-rock", dir, NULL };
-    if (run_root(MKISOFS_CMD, args) != 0)
-        die("mkisofs failed");
+    struct stat st;
+    if (stat(MKISOFS_CMD, &st) == 0) {
+        char *args[] = { "mkisofs", "-quiet", "-output", iso,
+            "-volid", "cidata", "-joliet", "-rock", dir, NULL };
+        if (run_root(MKISOFS_CMD, args) != 0)
+            die("mkisofs failed");
+    } else {
+        /* No cdrtools (the Pi's cross-built runtime): base makefs. ISO 9660
+         * upper-cases the volume id to CIDATA, which cloud-init's NoCloud
+         * also accepts; Rock Ridge keeps the user-data/meta-data names. */
+        char *args[] = { "makefs", "-t", "cd9660",
+            "-o", "rockridge,label=cidata", iso, dir, NULL };
+        if (run_root(MAKEFS_CMD, args) != 0)
+            die("makefs (cd9660) failed");
+    }
     chmod(iso, 0600);
     printf("%s\n", iso);
     return 0;
@@ -1474,7 +1548,8 @@ static void vmseed_cleanup(const char *name)
 }
 
 /* vmstart <name> <cpus> <ram_mb> <imagepath> <tap> <mac|-> <iso|->:
- * load nvmm, bring up the tap, launch QEMU daemonized under NVMM. */
+ * load nvmm, bring up the tap, launch QEMU daemonized under NVMM
+ * (aarch64: no nvmm; TCG on the `virt` machine with UEFI pflash). */
 static int do_vmstart(char *argv[])
 {
     const char *name = argv[2], *cpus = argv[3], *ram = argv[4];
@@ -1483,6 +1558,9 @@ static int do_vmstart(char *argv[])
     char drivebuf[600], netbuf[128], devbuf[128];
     char qmpbuf[300], serbuf[700], conlog[300];
     char seedpath[600], seeddrivebuf[640];
+#if defined(__aarch64__)
+    char efivars[600], codebuf[700], varsbuf[700], cdbuf[600];
+#endif
     int have_seed;
     struct stat st;
 
@@ -1524,9 +1602,17 @@ static int do_vmstart(char *argv[])
             die("vm already running");
     }
 
+#if defined(__aarch64__)
+    /* UEFI: read-only code + a per-VM writable vars copy (pflash 0/1) */
+    if (stat(QEMU_EFI_CODE, &st) != 0 || !S_ISREG(st.st_mode))
+        die("no UEFI firmware (" QEMU_EFI_CODE ")");
+    vm_efivars_path(image, name, efivars, sizeof(efivars));
+    vm_efivars_init(efivars);
+#else
     /* NVMM accelerator (idempotent; ignore "already loaded") */
     char *kld[] = { "kldload", "nvmm", NULL };
     run(KLDLOAD_CMD, kld);
+#endif
 
     /* Bring up the tap (create may fail if it exists — tolerate) */
     char *tc[] = { "ifconfig", (char *)tap, "create", NULL };
@@ -1567,10 +1653,23 @@ static int do_vmstart(char *argv[])
         "socket,id=console0,path=%s,server=on,wait=off,logfile=%s,logappend=on",
         serial, conlog);
 
-    char *a[40];
+    char *a[48];
     int n = 0;
+#if defined(__aarch64__)
+    a[n++] = "qemu-system-aarch64";
+    a[n++] = "-machine"; a[n++] = "virt";
+    a[n++] = "-cpu"; a[n++] = "cortex-a72";
+    a[n++] = "-accel"; a[n++] = "tcg,thread=multi,tb-size=256";
+    snprintf(codebuf, sizeof(codebuf),
+        "if=pflash,format=raw,unit=0,readonly=on,file=%s", QEMU_EFI_CODE);
+    snprintf(varsbuf, sizeof(varsbuf),
+        "if=pflash,format=raw,unit=1,file=%s", efivars);
+    a[n++] = "-drive"; a[n++] = codebuf;
+    a[n++] = "-drive"; a[n++] = varsbuf;
+#else
     a[n++] = "qemu-system-x86_64";
     a[n++] = "-machine"; a[n++] = "type=q35,accel=nvmm";
+#endif
     a[n++] = "-m"; a[n++] = (char *)ram;
     a[n++] = "-smp"; a[n++] = (char *)cpus;
     a[n++] = "-drive"; a[n++] = drivebuf;
@@ -1582,8 +1681,18 @@ static int do_vmstart(char *argv[])
     a[n++] = "-netdev"; a[n++] = netbuf;
     a[n++] = "-device"; a[n++] = devbuf;
     if (strcmp(iso, "-") != 0) {
+#if defined(__aarch64__)
+        /* virt has no IDE: the CD sits on virtio-scsi. bootindex=0 is
+         * -boot d's equivalent for the UEFI boot order (fw_cfg). */
+        snprintf(cdbuf, sizeof(cdbuf),
+            "if=none,id=cd0,media=cdrom,readonly=on,file=%s", iso);
+        a[n++] = "-device"; a[n++] = "virtio-scsi-pci,id=scsi0";
+        a[n++] = "-drive"; a[n++] = cdbuf;
+        a[n++] = "-device"; a[n++] = "scsi-cd,drive=cd0,bootindex=0";
+#else
         a[n++] = "-cdrom"; a[n++] = (char *)iso;
         a[n++] = "-boot"; a[n++] = "d";
+#endif
     }
     a[n++] = "-qmp"; a[n++] = qmpbuf;
     a[n++] = "-chardev"; a[n++] = serbuf;
@@ -1656,6 +1765,11 @@ static int do_vmdelete(const char *name, const char *volume)
     vm_image_path(name, volume, path, sizeof(path));
     if (access(path, F_OK) == 0 && unlink(path) != 0)
         die("failed to remove disk image");
+    {
+        char vars[600];
+        vm_efivars_path(path, name, vars, sizeof(vars));
+        unlink(vars);   /* aarch64 UEFI vars; absent on x86 */
+    }
     vmseed_cleanup(name);
     /* Sweep the persistent console log (kept across stop/start, but the VM
      * is gone now). Reuse path[] — the disk image is already unlinked. */

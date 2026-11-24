@@ -14,6 +14,11 @@
 # nginx's configure runs its test programs, so a reachable Pi is needed
 # for that step: PI_SSH (default: the tools/pisd key, root@$PI_HOST).
 #
+# dnsmasq 2.91 (h2dev's package version; DHCP for the app-VM bridge) is
+# built too, into /usr/local/sbin/dnsmasq. `ONLY=dnsmasq bin/arm-flynas-runtime`
+# rebuilds just dnsmasq into an existing WORK/rt and repacks the tarball
+# (ONLY=helper does the same for flynas-helper + flcrypt).
+#
 # Patches (all small, all applied here):
 #  - LuaJIT Makefile: DragonFly as a cross target (LUAJIT_OS_BSD).
 #  - LuaJIT lj_mcode.c: MAP_TRYFIXED on the mcode hints.  Without it every
@@ -68,6 +73,52 @@ fetch https://github.com/P-H-C/phc-winner-argon2/archive/refs/tags/20190702.tar.
 fetch https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.43/pcre2-10.43.tar.gz \
     pcre2-10.43.tar.gz \
     889d16be5abb8d05400b33c25e151638b8d4bac0e2d9c76e9d6923118ae8a34e
+fetch https://thekelleys.org.uk/dnsmasq/dnsmasq-2.91.tar.xz \
+    dnsmasq-2.91.tar.xz \
+    f622682848b33677adb2b6ad08264618a2ae0a01da486a93fd8cd91186b3d153
+
+# dnsmasq: plain make, no configure. config.h picks HAVE_BSD_NETWORK for
+# __DragonFly__; DNSSEC (nettle), IDN, ipset (pf tables) and inotify are
+# left out, none of them is used on the guest bridge.
+build_dnsmasq() {
+    step dnsmasq
+    rm -rf "$B/dnsmasq-2.91"
+    tar -xJf "$SRC/dnsmasq-2.91.tar.xz" -C "$B"
+    (cd "$B/dnsmasq-2.91" &&
+        make $J CC="$CC" CFLAGS="-Wall -O2" \
+            COPTS="-DNO_IPSET -DNO_INOTIFY -DNO_DUMPFILE" \
+            > ../dnsmasq.log 2>&1)
+    mkdir -p "$RT/usr/local/sbin"
+    cp "$B/dnsmasq-2.91/src/dnsmasq" "$RT/usr/local/sbin/dnsmasq"
+    llvm-strip-18 --strip-unneeded "$RT/usr/local/sbin/dnsmasq"
+}
+
+build_helper() {
+    step "flynas-helper, flcrypt"
+    mkdir -p "$RT/usr/local/flynas/bin" "$RT/usr/local/sbin"
+    F=$REPO/overlay/usr/local/flynas
+    $CC -O2 -static -o "$RT/usr/local/flynas/bin/flynas-helper" "$F/scripts/flynas-helper.c"
+    sh "$F/src/flcrypt/build-arm.sh" "$RT/usr/local/sbin/flcrypt" > /dev/null
+}
+
+pack() {
+    OUT=$WORK/flynas-runtime-aarch64.tgz
+    tar -czf "$OUT" --owner=0 --group=0 --mode=go-w -C "$RT" usr
+    ls -l "$OUT"
+}
+
+if [ -n "${ONLY:-}" ]; then	# ONLY="dnsmasq helper": refresh those in WORK/rt
+    [ -d "$RT/usr/local" ] || { echo "no $RT; run the full build first" >&2; exit 1; }
+    for o in $ONLY; do
+        case $o in
+        dnsmasq) build_dnsmasq ;;
+        helper) build_helper ;;
+        *) echo "ONLY: unknown step $o (dnsmasq, helper)" >&2; exit 1 ;;
+        esac
+    done
+    pack
+    exit 0
+fi
 
 rm -rf "$B"/* "$ST" "$RT"
 for f in openresty-1.25.3.1 sqlite-autoconf-3460100 20190702 pcre2-10.43; do
@@ -194,11 +245,7 @@ LUAJIT_INC=$ST/usr/local/include/luajit-2.1 LUAJIT_LIB=$ST/usr/local/lib \
 make $J >> ../../../nginx.log 2>&1
 make install DESTDIR="$ST" >> ../../../nginx.log 2>&1
 
-step "flynas-helper, flcrypt"
-mkdir -p "$RT/usr/local/flynas/bin" "$RT/usr/local/sbin"
-F=$REPO/overlay/usr/local/flynas
-$CC -O2 -static -o "$RT/usr/local/flynas/bin/flynas-helper" "$F/scripts/flynas-helper.c"
-sh "$F/src/flcrypt/build-arm.sh" "$RT/usr/local/sbin/flcrypt" > /dev/null
+build_helper
 
 step "runtime tree"
 mkdir -p "$RT/usr/local/nginx/sbin" "$RT/usr/local/nginx/conf" \
@@ -216,9 +263,8 @@ mkdir -p "$RT/usr/local/share"	# jit.* modules (-jv, -jdump)
 cp -R "$ST"/usr/local/share/luajit-2.1* "$RT/usr/local/share/"
 # ffi.load("sqlite3") / ("argon2") resolve through the ld-elf hints
 echo /usr/local/lib > "$RT/usr/local/libdata/ldconfig/flynas"
+build_dnsmasq
 find "$RT" -type f \( -perm -u+x -o -name '*.so*' \) \
     -exec llvm-strip-18 --strip-unneeded {} \; 2>/dev/null || true
 
-OUT=$WORK/flynas-runtime-aarch64.tgz
-tar -czf "$OUT" --owner=0 --group=0 --mode=go-w -C "$RT" usr
-ls -l "$OUT"
+pack
