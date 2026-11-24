@@ -52,9 +52,11 @@ emulating only the devices.
   - **Verify per CPU.** P0 records the EL for every CPU, not only the
     BSP.
 - **Physical address size:** the A72 PARange is 44 bits. Stage 2 uses a
-  40-bit IPA, a 4 KB granule, starting at level 1 with concatenated
-  tables (VTCR_EL2 T0SZ=24, SL0=1). That's enough for 8 GB of host RAM and
-  the virt machine's memory map.
+  39-bit IPA (512 GB), a 4 KB granule, starting at level 1 with a single
+  root table (VTCR_EL2 T0SZ=25, SL0=1; no concatenation). That's enough
+  for 8 GB of host RAM and the virt machine's memory map. (P1 changed this
+  from a 40-bit IPA with a concatenated two-page root: one page is
+  simpler, and 512 GB of guest physical space is plenty.)
 - **GIC-400 (GICv2 with virtualization extensions).** DTB
   `/soc/interrupt-controller@40041000`, `reg`:
 
@@ -130,7 +132,7 @@ there first, and only then on the Pi.
 - **`nvmm.ko` gains `aarch64/nvmm_aarch64.c` at EL1.** It's an
   `nvmm_impl` that handles VMIDs, stage-2 setup, vCPU state, exit
   decoding, the vtimer and virtual IRQ injection, and the vGIC (P5).
-- **`aarch64/nvmm_aarch64_hyp.S` and `nvmm_aarch64_hyp.c` run at EL2.**
+- **`aarch64/nvmm_aarch64_hypasm.S` runs at EL2** (`nvmm_aarch64_hyp.c` installs it).
   This code is deliberately tiny:
   - **Vectors:** an EL2 vector table, loaded at module init on every CPU
     through the stub's `hvc #0`. Unload restores `hyp_stub_vectors`.
@@ -144,19 +146,27 @@ there first, and only then on the Pi.
       at EL1.
     - `HYP_RESET`: reinstall the stub on unload.
   - **Its own address space:** EL2 has one translation regime (TTBR0_EL2,
-    48-bit, no ASIDs). The module builds EL2 page tables that map only:
-    - the hyp text, in its own linker section `.hyp.text`, read-only and
-      executable;
-    - hyp data;
-    - a per-CPU EL2 stack and per-CPU host-context save area;
-    - per-vCPU context pages, allocated from a hyp-mapped pool;
-    - the GICH page (device memory).
-
-    EL2 virtual address = kernel virtual address with the top 16 bits
-    cleared (the "kern_hyp_va" idea from Linux and FreeBSD), so the same
-    pointers work after one mask. EL2 runs with MMU and caches on.
-    Running with MMU off would make every access Device-nGnRnE and break
-    coherency with the host's cached writes.
+    48-bit, no ASIDs). As built in P1, EL2's tables **identity-map all
+    of RAM** (`dump_avail`, normal write-back, 1 GB/2 MB blocks where
+    aligned), so every pointer the runtime handles is a physical address:
+    the per-CPU area in TPIDR_EL2, vCPU contexts, stage-2 roots. Device
+    pages (GICH, for Stage B) get 4 KB device mappings when needed. EL2
+    runs with MMU and caches on. Running with MMU off would make every
+    access Device-nGnRnE and break coherency with the host's cached
+    writes.
+    - **The runtime runs at its physical address.** A module's text is
+      not physically contiguous, so `hyp_install()` copies everything
+      between `hyp_code_start` and `hyp_code_end` into contiguous pages,
+      cleans them to PoC (the init vectors run with EL2's MMU off) and
+      runs it there. That code is position independent: `adr`/`adrp` and
+      its own literal pool, no calls out.
+    - **Why not kern_hyp_va** (the original plan: EL2 VA = kernel VA with
+      the top bits cleared, as Linux and FreeBSD do): it needs the hyp
+      text mapped at its masked KVA and every shared object mapped
+      twice. The identity map is one loop over `dump_avail` and leaves
+      nothing to keep in sync. The cost: EL2 can reach all of RAM, which
+      is fine, because EL1 is the trusted host anyway (no pKVM-style
+      isolation is a goal).
 - **Why nVHE, not a "host at EL2" design:** the A72 has no VHE, so the
   host kernel can't run at EL2 without rewriting every EL1 system register
   access. nVHE keeps the kernel unchanged except for the timer (P0).
@@ -386,4 +396,54 @@ work. P2 and P1 carry most of the risk.
 
 ## 7. Progress
 
-(none yet)
+### P0 (fork `2766164ebd`, 2026-11-24)
+- **Timer.** The host runs on CNTP (INTID 30) when entered at EL2.
+  `hw.gtimer.phys=0` forces the virtual timer.
+- **Capability probe.** `machdep.hyp.{el2,boot_el,pa_bits,vmid_bits,gic}`.
+- **Results.**
+  - Pi: `boot_el: 2 2 2 2`, GICH/GICV with 4 LRs.
+  - Timing: sleeplat ppoll 1.005 ms, wakelat 8.6 µs.
+  - FlyNAS health 200.
+  - RAID6 suite: see below.
+
+### P1 EL2 runtime (fork `6c487d3632`, 2026-11-24)
+- **Files.** `sys/dev/virtual/nvmm/aarch64/`:
+  - `nvmm_aarch64_hypasm.S`: three vector tables (init with MMU off,
+    host hypercalls, guest exits) and the world switch.
+  - `nvmm_aarch64_hyp.c`: install/uninstall, EL2 identity map, the
+    self-test.
+  - `nvmm_aarch64_hyp.h`: context layout shared by the C and assembly.
+  - `nvmm_aarch64.c`: an `nvmm_impl` whose ident requires every CPU at
+    EL2 and the host on CNTP; machines and vCPUs come in P2.
+  - `nvmm_aarch64.h`: ABI draft.
+  - MI hooks in `nvmm.h`, `nvmm.c`, `nvmm_internal.h` and `nvmm_os.h`
+    (`machine/segments.h` is x86 only), plus `Makefile`. Built as a
+    module only (`MODULES_OVERRIDE=dev/virtual/nvmm`).
+- **Hypercalls.** `HYP_FN_PING`, `HYP_FN_RUN(ctx_pa)`,
+  `HYP_FN_RESET(stub_pa)` and `HYP_FN_TLBI_VMID(vttbr)`, numbered
+  `0x4e56000x`. `HYP_FN_INIT` goes through the init vectors.
+- **World switch state.**
+  - Host: x18–x30, ELR/SPSR_EL2, 24 EL1 system registers, MDCR_EL2.
+  - Guest: all GPRs, the same EL1 set, CNTV_CTL/CVAL, CNTVOFF, HCR,
+    VTTBR, VPIDR/VMPIDR, ESR/FAR/HPFAR on exit.
+  - Guest FP/SIMD traps (CPTR_EL2.TFP) until P2 adds lazy switching.
+  - CNTP traps for the guest (CNTHCTL EL1PCEN=0).
+  - `TLBI VMALLS12E1` on every entry (no VMID generations yet).
+  - EL2's own exceptions are recorded in the per-CPU area
+    (`fault_esr/elr/far`) and the CPU parks.
+  - EL2's identity map is execute-never except the runtime's pages, so
+    a mispredicted branch can't speculate into kernel text (A72 erratum
+    1319367 is about speculative AT).
+- **Test.**
+  - `sysctl debug.nvmm_hyp.test=N` runs a 6-instruction guest at IPA 0
+    (MMU off) on every CPU. The first exit must be EC 0x16, imm 0x42,
+    x0=0x1234, x1=0x1235, pc=0xc. Then N timed HVC round trips, and the
+    guest's own count must match.
+  - `debug.nvmm_hyp.cycle=N` uninstalls and reinstalls N times, testing
+    after each.
+- **virt (TCG, `virtualization=on`).**
+  - `-s 2` and `-s 4`: install on all CPUs, test PASS (2000 round trips
+    per CPU), 20 cycles PASS, kldunload, kldload, test PASS, unload.
+  - EL1 boot: MOD_LOAD returns ENOTSUP, test sysctl returns ENXIO.
+  - TCG timings are meaningless (~0.1 ms per exit).
+- **Pi:** pending (after the P0 RAID6 suite).
