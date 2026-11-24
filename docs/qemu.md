@@ -546,3 +546,86 @@ The coordinator puts these in every agent prompt.
       disable cloud-init after provisioning, or accept ~4 min extra per boot.
   - Guests: at most one at a time. Max temperature seen was 68.2 °C (T7), so
     the guest never had to be stopped for heat.
+- 2026-11-24, agent B, remeasured on kernel #69 (kevent precise-timeout fix
+  b2b8e346dd). **#69 is a 2–3× regression for QEMU guests.** It is not in
+  ppoll: QEMU's main loop now wakes about 1000 times a second, which raises
+  BQL contention, and libthr's mutex loses waiters. Each lost wakeup costs a
+  vCPU a tick (10–20 ms). Evidence and proposed libc/kernel fixes are in
+  `tools/ports/qemu-pi/kernel/NOTES.md` §2. Logs: `results/k69-boot.log`,
+  `results/k69-rerun.log`.
+
+  | | #63/#68 | #69 | #69 + `ppollq.so` (ppoll timeouts back on 10 ms) |
+  |---|---|---|---|
+  | smp 4 kept-disk boot to ssh, cloud-init off | 196–205 s (median 200) | 607, 623 s (1 GB); 643 s (2 GB + tap) | 205 s (1 GB), 211 s (2 GB) |
+  | guest `Mounting root: ok` | ~40 s | 165 s | 41 s |
+  | T4 xz -6 -T1 / gzip -6 (smp 4, 2 GB) | 105.4 / 16.55 s | 219.4 / 24.41 s | 128.2 / 14.52 s |
+  | T6 tap guest→host, MTU 1500, 40 MB | 4.5–5.4 MB/s | 1.42, 4.02 | 3.02, 5.34 |
+  | T6 tap host→guest | 1.7–3.2 | not measured (guest ssh timed out) | 3.47, 2.38 |
+  | T6 slirp guest→host | 3.1–3.8 | 2.17, 2.21 | 3.24, 3.54 |
+  | T6 slirp host→guest | 3.9–4.1 | 2.04, 2.68 | 4.38, 4.16 |
+  | ping host→guest over tap, idle (avg/max) | 3.3 / 6.9 ms (under load) | 7.2 / 49.8 ms | 27.3 / 259 ms |
+  | in-guest `usleep 1000`, per call minus fork | ~6.7 ms | not measured (guest ssh timed out) | ~35 ms |
+
+  - Natively, #69 ppoll is right: a pipe event wakes a waiter in ~12 µs
+    (`pi/wakelat.c`); 1 ms, 50 ms and 1 s timeouts are exact. The §1 fix
+    itself is correct.
+  - The shim (`pi/ppollq.c`) is a diagnostic and does not fully restore
+    #63: xz is 128 s against 105 s.
+  - Recommendation: keep #69 and fix libthr (NOTES.md §2, fix 1). Or, as a
+    stopgap, run the Pi at hz=1000. Until then the Pi's app VMs (T8) run
+    2–3× slower than on #63.
+- **2026-11-24, agent B, T8 (FlyNAS app VMs on the Pi, kernel #69): partial.**
+  FlyNAS was reinstalled with `install.sh` and the runtime/QEMU tarballs (26 s).
+  The admin, TOTP, `flynas.db` and `ssl/` were kept.
+  `/usr/local/flynas/{images,vms}` are symlinks to `/vm/flynas/`.
+  No `/etc` file changed (checked with cmp against `/vm/qemu-pi/etc-backup/`).
+  The pf, forwarding, bridge and dnsmasq setup is all runtime state from `flynas-helper netbridge`.
+  `tools/uitest/test-pi-vms.mjs` drives it through the UI.
+  - **Works:**
+    - TOTP login;
+    - `/api/apps` reports `host.available`, accel tcg;
+    - NAT network on and off (pf, forwarding, flynas0, dnsmasq all come up and are torn down cleanly);
+    - Forgejo install takes 1 s;
+    - VM start takes 3 s;
+    - the guest gets a DHCP lease;
+    - pf rdr `:20001 → 10.77.0.101:3000`;
+    - stop and delete through the API;
+    - on the first run the UI Stop/Start buttons also worked.
+  - **Fails:** no HTTP 200, because Docker never comes up usefully under TCG on #69.
+    - Run 1 (guest start 12:52) reached `docker run` about 35 min in.
+      It failed with "Cannot connect to the Docker daemon", because the recipe gave dockerd only 60 s.
+      Both recipes now wait up to 600 s for dockerd and log the result, and up to 900 s for the app's HTTP.
+    - Run 2 (13:30):
+      - `installing docker` came at about +20 min;
+      - `Starting Docker Daemon ... ok` at about +22 min;
+      - then 43 min with no serial output and no image pull: the tap counters were flat, while the guest still answered ping and showed its ssh banner.
+      - Most likely a `docker info` call that never returns, since it has no timeout, or a dockerd stalled by the #69 libthr mutex stalls (NOTES.md §2).
+      - FlyNAS guests give no ssh access, so I couldn't confirm which.
+      - Stopped and deleted at 65 min.
+  - **Next:**
+    - fix libthr, or use hz=1000 (NOTES.md §2), then rerun `test-pi-vms.mjs`;
+    - the recipes now run `timeout 20 docker info`; this is deployed to the Pi but not yet tested in a guest.
+
+- 2026-11-24, coordinator: the #69 slowdown is fixed.
+  - **Two fixes:**
+    - Fork cdf564b6bd fixes libthr, so a thread that has slept keeps the
+      umtx waiting bit when it takes the lock (lost wakeups). It's
+      installed on the Pi as `/lib/libc.so.8`; the old one is kept as
+      `libc.so.8.pre-umtx`.
+    - QEMU patch 0007 adds timer slack in `qemu_poll_ns`: on DragonFly,
+      timed polls end on the next 4 ms boundary (`QEMU_TIMER_SLACK_US`;
+      0 turns it off).
+  - **Ruled out:** hz=1000 didn't help: boot 317 s on the stock libc,
+    346 s on the patched one, xz about 195-200 s. So what remained after
+    the libc fix wasn't tick-rounded sleeps but the cost of on-time
+    main-loop wakeups under TCG.
+  - **Slack quantum** (preload shim, patched libc, `results/q*-libcnew.log`):
+    - 1 ms: boot 235 s, xz 184 s;
+    - 4 ms: boot 190 s, xz 148 s.
+  - **Final numbers** (`results/slack0007.log`, smp 4, no shim): boot 192 s,
+    xz 118.5 s, gzip 15.9 s, tap 4.3-5.6 MB/s, slirp 2.9-6.1 MB/s, ping
+    avg 2.4 ms / max 8 ms. For comparison, #68 was 200 s / 105 s /
+    16.6 s, and #69 with no fixes was 607 s / 219 s / 24.4 s.
+  - **Console noise:** "poll index 3 no-action … events=00000000" comes
+    from QEMU passing `events=0` pollfds (`sys_generic.c` krateprintf). It's
+    harmless.

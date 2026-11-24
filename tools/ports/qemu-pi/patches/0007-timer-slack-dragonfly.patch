@@ -1,0 +1,50 @@
+DragonFly: timer slack for qemu_poll_ns (QEMU_TIMER_SLACK_US, default 4 ms).
+Precise ppoll timeouts (fork b2b8e346dd) made TCG guests 1.5-3x slower on
+the Pi; see docs/qemu.md §9 (2026-11-24 coordinator).
+
+--- a/util/qemu-timer.c	2026-11-24 10:50:18.206887560 -0500
++++ b/util/qemu-timer.c	2026-11-24 10:50:18.232559300 -0500
+@@ -322,8 +322,43 @@
+ /* qemu implementation of g_poll which uses a nanosecond timeout but is
+  * otherwise identical to g_poll
+  */
++#ifdef __DragonFly__
++/*
++ * Timer slack for the poll loops.  DragonFly's ppoll() honours timeouts
++ * to the microsecond, and with TCG every early wakeup takes the BQL and
++ * kicks vCPUs: precise deadlines made guests 1.5-3x slower on a Pi 4.
++ * End each timed poll on the next QEMU_TIMER_SLACK_US boundary of the
++ * monotonic clock (default 4000; 0 disables), so nearby deadlines
++ * coalesce.  fd events still wake the loop at once.
++ */
++static int64_t qemu_poll_slack_ns(void)
++{
++    static int64_t slack = -1;
++
++    if (slack < 0) {
++        const char *e = getenv("QEMU_TIMER_SLACK_US");
++        int64_t us = e ? strtoll(e, NULL, 10) : 4000;
++
++        slack = us > 0 && us <= 1000000 ? us * 1000 : 0;
++    }
++    return slack;
++}
++#endif
++
+ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+ {
++#ifdef __DragonFly__
++    int64_t slack = qemu_poll_slack_ns();
++
++    if (timeout > 0 && slack > 0) {
++        int64_t now = get_clock();
++        int64_t end = now + timeout;
++
++        if (end > now) {
++            timeout = (end + slack - 1) / slack * slack - now;
++        }
++    }
++#endif
+ #ifdef CONFIG_PPOLL
+     if (timeout < 0) {
+         return ppoll((struct pollfd *)fds, nfds, NULL, NULL);
