@@ -347,3 +347,202 @@ The coordinator puts these in every agent prompt.
       `shm_open(SHM_ANON)` fallback in `util/memfd.c`.
     - `test-coroutine`, which exercises the DPorts signal-mask workaround.
     - Firmware lookup (`-L help`; edk2 pflash by bare name).
+- 2026-11-24, agent B (Pi tests). **T1–T5 and T7 pass; T6 is partial**
+  (no flynas0/pf NAT/dnsmasq on the Pi). The scripts are in
+  `tools/ports/qemu-pi/pi/` and the logs in `tools/ports/qemu-pi/results/`.
+  No QEMU patch was needed. One kernel bug was found: precise `ppoll`
+  timeouts are rounded to the hardclock tick. Write-up and a two-line fix are in
+  `tools/ports/qemu-pi/kernel/NOTES.md`.
+  - **Install.**
+    - `tar -xzpf qemu-aarch64-dragonfly.tgz -C /` then
+      `ldconfig -m /usr/local/lib`. This leaves `/` with 874 MB free
+      (1980 MB slice).
+    - Work tree on the Pi: `/vm/qemu-pi/{pkg,img,seed,bin,runs,data,netboot,unit-tests}`.
+    - `/vm` is UFS on `da3s5`, not HAMMER2.
+    - Guest helper `vm.sh`:
+      - `start [-s SMP] [-m MB] [-k] [-n NAME] [-x ARGS]`, plus `ssh` and `stop`;
+      - enforces one guest, ≤ 2 GB RAM and ≤ 4 vCPUs, and runs QEMU under `timeout`;
+      - the command line is in the script.
+  - **T1 pass.**
+    - `--version`, `-machine help` and `-cpu help` (lists cortex-a72 and max)
+      all work.
+    - `-L help` lists `/usr/local/bin/../share/qemu-firmware` and `…/share/qemu`,
+      so patch 0006 works.
+    - **RWX code buffer works**: edk2 reaches its UEFI shell in < 40 s.
+    - `-vga none -display none` works on `virt`.
+    - `edk2-aarch64-code.fd` and `edk2-arm-vars.fd` are both 67108864 bytes.
+    - `qemu-img` create, info and check all work on qcow2 and raw.
+    - 2 GB round trip raw→qcow2 (8.9 s) and back to raw (7.8 s): the sha256
+      matches and `qemu-img compare` is identical.
+  - **T2 pass.** All 12 tests are ok:
+    - coroutine 12, aio 27, aio-multithread 5, thread-pool 6, bitops 6,
+      qemu-opts 19, util-sockets 8, qht 2, int128 11, bufferiszero 1,
+      qgraph 23;
+    - rcu-list 3 under `-m quick`; the full run is too long.
+    - Coroutine perf:
+      - lifecycle 1M in 0.26 s; yield 24 s; cost 30 s;
+      - `/perf/nesting` is still running at 120 s. 1000-deep nesting
+        overflows the coroutine pool, so each pass mmaps ~600 stacks. That is
+        slow, not wrong.
+  - **T3, first boots.**
+    - Netboot `vmlinuz-virt` + initramfs, smp 2 / 1 GB: initramfs shell in
+      34 s; guest init starts at 10.6 s.
+    - Cloud image `alpine-3.24.4-aarch64-cloudinit-r0.qcow2`
+      (sha512 checked) with edk2 pflash and a NoCloud seed.
+      Time from launch to ssh:
+      - first boot with cloud-init: smp 4 / 2 GB 390 s, smp 4 / 1 GB 371 s;
+      - smp 2 / 1 GB: cloud-init finished at 426 s.
+    - Alpine reruns every cloud-init stage on *every* boot, about 4 min under
+      TCG, and sshd only starts after cloud-final. A kept-disk reboot took 489 s.
+    - With `/etc/cloud/cloud-init.disabled` touched after the first boot, a
+      reboot takes **~200 s** (smp 4).
+    - Poweroff takes ~58 s.
+    - **Exit loop** (`pi/bootloop.sh SMP 20`):
+      - boot 1 fresh, boots 2–20 on the kept disk with cloud-init disabled;
+      - each boot checks guest `nproc` and greps `dmesg` and the serial log
+        for oops, segfault and illegal-instruction markers.
+      - smp 4 / 1 GB: **20/20 OK**:
+        - first boot 371 s, then 196–205 s (median 200 s);
+        - 0 crash markers;
+        - Pi 59–62 °C.
+      - smp 2 / 1 GB: **20/20 OK**:
+        - first boot 350 s, then 190–207 s (median 195 s);
+        - 0 crash markers.
+      - smp 1 / 1 GB: **20/20 OK**:
+        - first boot 322 s, then 204–209 s (median 207 s);
+        - 0 crash markers.
+      - Boot time hardly depends on `-smp`. Boot is mostly serial, and
+        the timer quantisation below adds idle waits.
+      - No hangs in the 60 boots. Pi temperature stayed at 58–62 °C.
+  - **T4 pass** (well under 20×).
+    - Setup:
+      - guest smp 4 / 2 GB, `-cpu cortex-a72`, OpenSSL 3.5;
+      - native is the Pi with LibreSSL 3.6.1 at 1200 MHz.
+      - Native has no AES/SHA instructions (TCG emulates them for the guest).
+    - `openssl speed`, 8 KB blocks:
+
+      | | native | guest | slower by |
+      |---|---|---|---|
+      | sha256 | 82.8 MB/s | 27.2 MB/s | 3.0× |
+      | aes-128-cbc | 72.0 MB/s | 14.3 MB/s | 5.0× |
+
+    - On the 10 MB vmlinuz, native vs guest (slower by):
+
+      | | native | guest | slower by |
+      |---|---|---|---|
+      | `xz -6 -T1` | 9.9 s | 105 s | 10.7× |
+      | `gzip -6` | 1.2 s | 16.6 s | 13.9× |
+      | `bzip2 -9` | 5.8 s | 100 s | 17.4× |
+      | `xz -d` | 0.32 s | 3.0 s | 9.5× |
+
+    - `7z b 1 -md22` total rating: `-mmt1` 139 MIPS, `-mmt4` 427 MIPS.
+      That is 3.07× scaling, so MTTCG works.
+    - gcc on an 803-line generated C file: `-O2` 7 min 36 s, `-O0` 68 s.
+    - fork+exec of `/bin/true`: 55 ms.
+    - An idle guest costs ~6% of one host core.
+    - `apk add openssl build-base xz 7zip fio iperf3` over slirp: 200 s.
+  - **T5 pass**, on UFS `/vm`; HAMMER2 was not used.
+    - Native `dd` 1 GB on `/vm`: write 225 MB/s, read 793 MB/s (cached).
+    - Guest `cache=none,aio=threads`, measured with fio (1M qd4 direct
+      libaio; 4k qd16 for 30 s) and `dd` 1 GB:
+
+      | image | seq write | seq read | 4k randread | 4k randwrite | `dd` write (fsync) | `dd` read |
+      |---|---|---|---|---|---|---|
+      | raw | 113 MB/s | 79 MB/s | 397 IOPS | 343 IOPS | 40.8 MB/s | 81.7 MB/s |
+      | qcow2 | 121 MB/s | 78 MB/s | 340 IOPS | 321 IOPS | 39.5 MB/s | 82.8 MB/s |
+
+    - Integrity: 1 GB of urandom (sha256 `6d5c182b…299f`) matched in each check:
+      - in the guest, on both disks;
+      - on the host for raw, after poweroff;
+      - in the guest for qcow2, after a reboot.
+    - `qemu-img check` is clean.
+  - **T7 pass** (`pi/t7-run.sh` and `pi/t7-guest.sh`, results in `results/t7.log`).
+    - Setup:
+      - fresh guest, smp 4 / 2 GB, booted to ssh in 381 s;
+      - the recipes' steps run as root;
+      - slirp forwards 3000 and 8080 to the Pi's loopback.
+    - Times from the start of the script:
+
+      | step | at | took |
+      |---|---|---|
+      | `apk add docker docker-cli-compose iptables ip6tables` | 183 s | 183 s |
+      | dockerd 29.9.3 up | 252 s | 69 s |
+      | `codeberg.org/forgejo/forgejo:11` pulled (256 MB) | 463 s | 211 s |
+      | first HTTP 200 from forgejo | 629 s | 131 s after `docker run` |
+      | `vaultwarden/server:1.37.2` pulled (403 MB) | 964 s | 335 s |
+      | vaultwarden `/alive` 200 | 1007 s | 15 s after `docker run` |
+
+    - Page loads, from the Pi through slirp (`fetch`, first try then warm):
+      - forgejo `/`: 0.80 s, then 0.40 s;
+      - forgejo `/explore/repos`: 0.93 s, then 0.48 s;
+      - vaultwarden `/`: 0.23 s, then 0.18 s;
+      - vaultwarden `/alive`: 0.14 s.
+    - Memory:
+      - container RSS: forgejo 126 MiB, vaultwarden 7.6 MiB;
+      - guest used 319 MB, rest is cache; root fs at 1.1 GB of 3.6 GB;
+      - QEMU RSS 2.5 GB (the guest's whole 2 GB is touched) at 22% CPU idle.
+    - Temperature peaked at 68.2 °C during the pulls.
+  - **T6, partial.**
+    - The full setup (flynas0 bridge, pf NAT, dnsmasq) cannot be run on the Pi
+      today, and §7 forbids sysctl changes:
+      - there is no `flynas0`, and pf is disabled;
+      - `net.inet.ip.forwarding=0`;
+      - no dnsmasq is built.
+    - So I tested slirp and an isolated host-only tap:
+      - Pi side: `ifconfig tap0 create; ifconfig tap0 inet 10.77.0.1/24`;
+      - QEMU: `-netdev tap,id=t0,ifname=tap0,script=no,downscript=no`;
+      - guest: `ip addr add 10.77.0.2/24 dev eth1`.
+    - slirp: DHCP 10.0.2.15, DNS, `apk update`/`add` and wget from the
+      internet (~1.4 MB/s) all work.
+    - The tap backend works both ways. `tap0` is destroyed afterwards.
+    - Throughput was measured with `pi/tcpbench.py` in the guest (a Python
+      socket loop) against `nc` on the Pi, 40 MB per run, MTU 1500, two runs.
+      Busybox `nc` in the guest caps at ~1.2–1.5 MB/s by itself, so don't use
+      it for this.
+
+      | path | guest→host | host→guest |
+      |---|---|---|
+      | tap | 4.5–5.4 MB/s | 1.7–3.2 MB/s |
+      | slirp | 3.1–3.8 MB/s | 3.9–4.1 MB/s |
+
+    - tap at MTU 9000, guest→host: 8.75 MB/s.
+    - The guest's internal loopback iperf3 does 31 MB/s, so the virtual NIC
+      path is the limit, not the guest CPU alone.
+    - RTT:
+      - ping host→guest over tap: 1.8 ms min, 3.3 ms avg under load;
+      - guest TCP srtt under load: 11–25 ms;
+      - retransmits are negligible.
+    - QEMU threads are not saturated during transfers (main loop ~23%,
+      vCPUs 14–43%), so the path is latency-bound. One likely factor is the
+      kernel bug below.
+  - **Kernel bug** (MI code; evidence and patch in
+    `tools/ports/qemu-pi/kernel/NOTES.md`):
+    - `ppoll()` with fds and a 1 ms timeout sleeps ~10 ms. With 0 fds, or with
+      `nanosleep`, it sleeps 1.0 ms.
+    - `kern_kevent()` re-checks its deadline with the tick-granular
+      `getnanouptime()`, so the precise systimer sleep just repeats until the
+      next hardclock.
+    - QEMU's main loop and all of its timers live in that ppoll. In the guest,
+      `usleep 1000` takes ~6.7 ms.
+    - Proposed fix: use `nanouptime()` when `KEVENT_TIMEOUT_PRECISE` is set.
+      There is no reasonable QEMU-side workaround.
+    - Separately, `pthread_cond_timedwait` (umtx) is also tick-based (1 ms
+      becomes 20 ms), but QEMU only uses it for long waits.
+  - **Answers for agent C.**
+    - The edk2 code and vars files are both 64 MiB.
+    - `-vga none` (and `-display none`) works on `virt`.
+    - A seed made with `makefs -t cd9660 -o rockridge,label=CIDATA seed.iso dir`
+      works as the NoCloud seed. Use the Pi's own `/usr/sbin/makefs`; the
+      host's `tools/host/bin/makefs` is FFS-only. Attach it as
+      `-drive if=virtio,format=raw,media=cdrom,readonly=on,file=seed.iso`.
+      cloud-init logs "Detected DataSourceNoCloud … /dev/vdb".
+    - The Alpine image's cloud-init sets `disable_root`, so a root key is
+      forced to a "login as alpine" message. Use `alpine` plus `doas`; there
+      is no sudo.
+    - **Vars**: the image boots through the removable-media fallback. If the
+      device set changes while a kept `vars.fd` is reused, edk2 stops in the
+      UEFI shell. Re-copy `edk2-arm-vars.fd` whenever disks or NICs change.
+    - Boot is ~6 min with cloud-init and ~3.5 min without. FlyNAS should
+      disable cloud-init after provisioning, or accept ~4 min extra per boot.
+  - Guests: at most one at a time. Max temperature seen was 68.2 °C (T7), so
+    the guest never had to be stopped for heat.
