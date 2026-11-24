@@ -1,0 +1,340 @@
+#!/bin/bash
+# arm-qemu [WORK] — cross-build QEMU (TCG only) for the Pi (aarch64
+# DragonFly) and pack it as WORK/qemu-aarch64-dragonfly.tgz.
+# Plan and test stages: docs/qemu.md (this script is §3, its test T0).
+#
+# Like bin/arm-flynas-runtime: pinned, sha256-checked sources in WORK/src,
+# built with tools/host/ubin/cc (clang-18 + lld) against tools/sysroot,
+# installed into WORK/stage/usr/local, then the shipped subset is copied to
+# WORK/pkg and tarred.  Versions match h2dev's DPorts packages:
+#   libffi 3.4.6, pcre2 10.43, glib 2.80.5, pixman 0.44.2, libslirp 4.9.1,
+#   QEMU 9.2.4 (targets aarch64-softmmu, x86_64-softmmu) with its bundled
+#   dtc (fetched here: the release tarball no longer carries subprojects/dtc).
+# glib's libintl is the proxy-libintl subproject (no gettext, -Dnls=disabled).
+#
+# Tarball contents (install on the Pi with tar -xzpf … -C /):
+#   /usr/local/bin/{qemu-system-aarch64,qemu-system-x86_64,qemu-img}
+#   /usr/local/lib/<the .so files they need>   (all binaries: RUNPATH /usr/local/lib)
+#   /usr/local/share/qemu/                     (edk2, x86 BIOS/option ROMs, keymaps)
+# pcre2 is built exactly as in arm-flynas-runtime, so the libpcre2-8.so.0
+# both tarballs carry is interchangeable.
+#
+# QEMU's unit tests from docs/qemu.md T2 are built too and copied to
+# WORK/unit-tests/ (not in the tarball; they need the tarball's libraries).
+#
+# Patches live in WORK/patches (00xx QEMU, 01xx glib), adapted from
+# DeltaPorts emulators/qemu and devel/glib20 plus our own arm64 ones; see
+# the header of each file.
+#
+# Every step is stamped with a key over its recipe, sources, patches and
+# the previous step's key, so a rerun with nothing changed does nothing,
+# and changing one step rebuilds it and the steps after it.
+# Each step runs under tools/locks/host-build.lock, niced, with -j2
+# (the host overheats; one build at a time).
+set -e
+
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+T=$REPO/tools
+WORK=${1:-$T/ports/qemu-pi}
+WORK=$(mkdir -p "$WORK" && cd "$WORK" && pwd)
+UB=$T/host/ubin
+SYS=$T/sysroot
+CC=$UB/cc
+CXX=$UB/c++
+J=${J:--j2}
+LOCK=$T/locks/host-build.lock
+
+SRC=$WORK/src B=$WORK/build ST=$WORK/stage PK=$WORK/pkg PATCHES=$WORK/patches
+LOGS=$WORK/logs
+mkdir -p "$SRC" "$B" "$LOGS" "$T/locks"
+OUT=$WORK/qemu-aarch64-dragonfly.tgz
+QV=9.2.4
+
+step() { echo "== $*"; }
+die() { echo "arm-qemu: $*" >&2; exit 1; }
+
+fetch() {	# fetch FILE SHA256 URL...
+    local f=$1 sum=$2 u; shift 2
+    if [ ! -f "$SRC/$f" ] || ! echo "$sum  $SRC/$f" | sha256sum -c --quiet 2>/dev/null; then
+        rm -f "$SRC/$f"
+        for u in "$@"; do
+            curl -fL --connect-timeout 30 -o "$SRC/$f.part" "$u" &&
+                mv "$SRC/$f.part" "$SRC/$f" && break
+        done
+    fi
+    [ -f "$SRC/$f" ] || die "cannot fetch $f"
+    echo "$sum  $SRC/$f" | sha256sum -c --quiet || die "$f: sha256 mismatch"
+}
+
+fetch libffi-3.4.6.tar.gz \
+    b0dea9df23c863a7a50e825440f3ebffabd65df1497108e5d437747843895a4e \
+    https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz
+fetch pcre2-10.43.tar.gz \
+    889d16be5abb8d05400b33c25e151638b8d4bac0e2d9c76e9d6923118ae8a34e \
+    https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.43/pcre2-10.43.tar.gz
+fetch glib-2.80.5.tar.xz \
+    9f23a9de803c695bbfde7e37d6626b18b9a83869689dd79019bf3ae66c3e6771 \
+    https://download.gnome.org/sources/glib/2.80/glib-2.80.5.tar.xz
+fetch proxy-libintl-0.4.tar.gz \
+    13ef3eea0a3bc0df55293be368dfbcff5a8dd5f4759280f28e030d1494a5dffb \
+    https://github.com/frida/proxy-libintl/archive/refs/tags/0.4.tar.gz
+fetch pixman-0.44.2.tar.gz \
+    6349061ce1a338ab6952b92194d1b0377472244208d47ff25bef86fc71973466 \
+    https://cairographics.org/releases/pixman-0.44.2.tar.gz
+fetch libslirp-v4.9.1.tar.gz \
+    3970542143b7c11e6a09a4d2b50f30a133473c41f15ed0bdcc3b7a1c450d9a5c \
+    https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.1/libslirp-v4.9.1.tar.gz
+fetch dtc-1.7.2.tar.xz \
+    92d8ca769805ae1f176204230438fe52808f4e1c7944053c9eec0e649b237539 \
+    https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.7.2.tar.xz \
+    https://www.kernel.org/pub/software/utils/dtc/dtc-1.7.2.tar.xz
+fetch qemu-$QV.tar.xz \
+    f3cc1c4eabfdb288218ac3e33763dbe9e276d8bc890b867a2335d58de2ddd39a \
+    https://download.qemu.org/qemu-$QV.tar.xz
+
+# --- toolchain glue ------------------------------------------------------
+# Libraries are staged under ST/usr/local; pkg-config prefixes ST to the
+# -I/-L paths of their .pc files (/usr/local/...), so the stage is found at
+# build time and the binaries still say /usr/local/lib at run time.
+# zlib comes from the sysroot (the compiler's --sysroot finds -lz).
+mkdir -p "$WORK/pc"
+cat > "$WORK/pc/zlib.pc" <<EOF
+Name: zlib
+Description: zlib from the DragonFly sysroot
+Version: $(sed -n 's/^#define ZLIB_VERSION "\(.*\)"/\1/p' "$SYS/usr/include/zlib.h")
+Libs: -lz
+Cflags:
+EOF
+cat > "$WORK/xpkg-config" <<EOF
+#!/bin/sh
+PKG_CONFIG_LIBDIR=$ST/usr/local/lib/pkgconfig:$WORK/pc PKG_CONFIG_PATH= \\
+PKG_CONFIG_SYSROOT_DIR=$ST exec pkg-config "\$@"
+EOF
+chmod 755 "$WORK/xpkg-config"
+
+COPT="-O2 -mtune=cortex-a72"
+LDOPT="-Wl,-rpath,/usr/local/lib -Wl,--enable-new-dtags -Wl,-rpath-link,$ST/usr/local/lib"
+cat > "$WORK/cross.ini" <<EOF
+[binaries]
+c = '$CC'
+cpp = '$CXX'
+ar = 'llvm-ar-18'
+nm = 'llvm-nm-18'
+ranlib = 'llvm-ranlib-18'
+strip = 'llvm-strip-18'
+objcopy = 'llvm-objcopy-18'
+readelf = 'llvm-readelf-18'
+pkg-config = '$WORK/xpkg-config'
+
+[built-in options]
+c_args = [$(printf "'%s', " $COPT)]
+cpp_args = [$(printf "'%s', " $COPT)]
+c_link_args = [$(printf "'%s', " $LDOPT)]
+cpp_link_args = [$(printf "'%s', " $LDOPT)]
+
+[properties]
+needs_exe_wrapper = true
+# glib's run-time probes, answered for DragonFly libc
+have_c99_vsnprintf = true
+have_c99_snprintf = true
+have_unix98_printf = true
+va_val_copy = true
+growing_stack = false
+have_strlcpy = true
+have_proc_self_cmdline = false
+
+[host_machine]
+system = 'dragonfly'
+cpu_family = 'aarch64'
+cpu = 'cortex-a72'
+endian = 'little'
+EOF
+
+XC="--host=aarch64-unknown-dragonfly --build=x86_64-linux-gnu --prefix=/usr/local \
+    CC=$CC CXX=$CXX AR=llvm-ar-18 RANLIB=llvm-ranlib-18 STRIP=llvm-strip-18 NM=llvm-nm-18 \
+    CFLAGS='$COPT' LDFLAGS='$LDOPT'"
+# -Db_lundef=false: DragonFly's environ lives in crt1.o, not libc, so a
+# shared library that uses it cannot link with --no-undefined.
+MESON_STD="--cross-file $WORK/cross.ini --prefix=/usr/local --libdir=lib \
+    --buildtype=release --default-library=shared --wrap-mode=nodownload \
+    -Db_lundef=false"
+
+# --- steps ---------------------------------------------------------------
+# unpack TARBALL DIR: fresh source tree B/DIR
+unpack() { rm -rf "$B/$2"; tar -xf "$SRC/$1" -C "$B"; [ -d "$B/$2" ] || die "no $2 in $1"; }
+patches() {	# patches DIR GLOB: apply WORK/patches/GLOB in order
+    local p
+    for p in "$PATCHES"/$2; do
+        [ -f "$p" ] || continue
+        echo "   patch $(basename "$p")"
+        patch -d "$B/$1" -p1 -s -N --no-backup-if-mismatch < "$p"
+    done
+}
+
+build_libffi() {
+    unpack libffi-3.4.6.tar.gz libffi-3.4.6
+    cd "$B/libffi-3.4.6"
+    eval ./configure $XC --disable-docs --disable-static --enable-shared
+    make $J
+    make install DESTDIR="$ST"
+}
+
+build_pcre2() {	# same flags as bin/arm-flynas-runtime
+    unpack pcre2-10.43.tar.gz pcre2-10.43
+    cd "$B/pcre2-10.43"
+    eval ./configure $XC --enable-jit --disable-pcre2grep-libz \
+        --disable-pcre2grep-libbz2
+    make $J
+    make install DESTDIR="$ST"
+}
+
+build_glib() {
+    unpack glib-2.80.5.tar.xz glib-2.80.5
+    tar -xzf "$SRC/proxy-libintl-0.4.tar.gz" -C "$B/glib-2.80.5/subprojects"
+    mv "$B/glib-2.80.5/subprojects/proxy-libintl-0.4" "$B/glib-2.80.5/subprojects/proxy-libintl"
+    patches glib-2.80.5 '01??-*.patch'
+    cd "$B/glib-2.80.5"
+    eval meson setup _b $MESON_STD -Dtests=false -Dinstalled_tests=false \
+        -Dintrospection=disabled -Dnls=disabled -Dlibmount=disabled \
+        -Dselinux=disabled -Dxattr=false -Dlibelf=disabled -Dsysprof=disabled \
+        -Dman-pages=disabled -Ddocumentation=false -Ddtrace=false \
+        -Dsystemtap=false -Dproxy-libintl:default_library=static
+    ninja -C _b $J
+    DESTDIR="$ST" meson install -C _b --no-rebuild
+}
+
+build_pixman() {
+    unpack pixman-0.44.2.tar.gz pixman-0.44.2
+    cd "$B/pixman-0.44.2"
+    eval meson setup _b $MESON_STD -Dtests=disabled -Ddemos=disabled \
+        -Dgtk=disabled -Dlibpng=disabled -Dopenmp=disabled -Dtimers=false \
+        -Da64-neon=enabled
+    ninja -C _b $J
+    DESTDIR="$ST" meson install -C _b --no-rebuild
+}
+
+build_slirp() {
+    unpack libslirp-v4.9.1.tar.gz libslirp-v4.9.1
+    cd "$B/libslirp-v4.9.1"
+    eval meson setup _b $MESON_STD
+    ninja -C _b $J
+    DESTDIR="$ST" meson install -C _b --no-rebuild
+}
+
+UNIT_TESTS="test-coroutine test-aio test-aio-multithread test-thread-pool
+    test-bitops test-qemu-opts test-util-sockets test-qht test-rcu-list
+    test-int128 test-bufferiszero test-qgraph"
+
+build_qemu() {
+    unpack qemu-$QV.tar.xz qemu-$QV
+    tar -xJf "$SRC/dtc-1.7.2.tar.xz" -C "$B/qemu-$QV/subprojects"
+    mv "$B/qemu-$QV/subprojects/dtc-1.7.2" "$B/qemu-$QV/subprojects/dtc"
+    patches qemu-$QV '00??-*.patch'
+    rm -rf "$B/qemu-obj"; mkdir "$B/qemu-obj"; cd "$B/qemu-obj"
+    # configure takes the cross tools from the environment and writes its
+    # own meson cross file; PKG_CONFIG is our stage wrapper.
+    CC=$CC CXX=$CXX AR=llvm-ar-18 NM=llvm-nm-18 RANLIB=llvm-ranlib-18 \
+    STRIP=llvm-strip-18 OBJCOPY=llvm-objcopy-18 READELF=llvm-readelf-18 \
+    PKG_CONFIG=$WORK/xpkg-config \
+    "$B/qemu-$QV/configure" --cross-prefix=aarch64-unknown-dragonfly- \
+        --host-cc=cc --prefix=/usr/local \
+        --extra-cflags="$COPT" --extra-ldflags="$LDOPT" \
+        --target-list=aarch64-softmmu,x86_64-softmmu \
+        --enable-tcg --enable-slirp --enable-fdt=internal --enable-tools \
+        --disable-download --disable-docs --disable-gtk --disable-sdl \
+        --disable-opengl --disable-curses --disable-spice --disable-netmap \
+        --disable-libdw --disable-werror --disable-capstone \
+        --disable-vnc-jpeg --disable-png --disable-vnc-sasl \
+        --disable-nvmm --disable-kvm --disable-xen --disable-guest-agent \
+        --disable-gio --disable-gnutls --disable-nettle --disable-gcrypt \
+        --disable-zstd --disable-lzo --disable-snappy --disable-bzip2 \
+        --disable-libssh --disable-curl --disable-libusb --disable-usb-redir \
+        --disable-smartcard --disable-libiscsi --disable-libnfs \
+        --disable-stack-protector --audio-drv-list=
+    ninja $J
+    DESTDIR="$ST" meson install --no-rebuild --quiet
+}
+
+build_unittests() {
+    cd "$B/qemu-obj"
+    ninja $J $(for t in $UNIT_TESTS; do echo tests/unit/$t; done)
+    rm -rf "$WORK/unit-tests"; mkdir -p "$WORK/unit-tests"
+    for t in $UNIT_TESTS; do
+        llvm-strip-18 -o "$WORK/unit-tests/$t" "tests/unit/$t"
+    done
+}
+
+# Files from share/qemu that are of no use to aarch64/x86_64 guests.
+SHARE_DROP='*ppc* *s390* opensbi-* u-boot* hppa-* slof.bin skiboot.lid
+    openbios-* palcode-* qemu_vga.ndrv npcm* edk2-riscv* edk2-loongarch*
+    edk2-arm-code.fd edk2-i386-code.fd edk2-i386-secure-code.fd canyonlands*
+    petalogix* bamboo* QEMU,* *.dtb vof* pnv-* trace-events-all qemu-nsis.bmp
+    firmware/*-edk2-arm.json firmware/*-edk2-i386*.json
+    firmware/*-edk2-loongarch64.json firmware/*-edk2-riscv64.json'
+BINS="qemu-system-aarch64 qemu-system-x86_64 qemu-img"
+
+build_pack() {
+    rm -rf "$PK"; mkdir -p "$PK/usr/local/bin" "$PK/usr/local/lib" "$PK/usr/local/share"
+    local b l f
+    for b in $BINS; do cp "$ST/usr/local/bin/$b" "$PK/usr/local/bin/"; done
+    cp -R "$ST/usr/local/share/qemu" "$PK/usr/local/share/"
+    (cd "$PK/usr/local/share/qemu"; for f in $SHARE_DROP; do rm -rf $f; done)
+    # the stage's shared libraries the binaries need, transitively
+    local todo="$BINS" seen=""
+    while [ -n "$todo" ]; do
+        set -- $todo; f=$1; shift; todo="$*"
+        case $f in qemu-*) f=$PK/usr/local/bin/$f ;; *) f=$PK/usr/local/lib/$f ;; esac
+        for l in $(llvm-readelf-18 -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+            case " $seen " in *" $l "*) continue ;; esac
+            seen="$seen $l"
+            if [ -e "$ST/usr/local/lib/$l" ]; then
+                cp -L "$ST/usr/local/lib/$l" "$PK/usr/local/lib/$l"
+                todo="$todo $l"
+            elif [ ! -e "$SYS/lib/$l" ] && [ ! -e "$SYS/usr/lib/$l" ]; then
+                die "$f needs $l, which is neither staged nor in the sysroot"
+            fi
+        done
+    done
+    find "$PK/usr/local/bin" "$PK/usr/local/lib" -type f \
+        -exec llvm-strip-18 --strip-unneeded {} \;
+    tar -cf - --sort=name --owner=0 --group=0 --mode=go-w \
+        --mtime=@0 -C "$PK" usr | gzip -n9 > "$OUT.part"
+    mv "$OUT.part" "$OUT"
+}
+
+# --- driver ---------------------------------------------------------------
+KEY=$( { cat "$WORK/cross.ini" "$WORK/xpkg-config" "$WORK/pc/zlib.pc"
+         echo "$XC $MESON_STD $J"; } | sha256sum | cut -c1-16)
+run() {	# run NAME [PATCH-GLOB]: build_NAME unless its stamp matches
+    local n=$1 g=$2 stamp=$B/.stamp-$1
+    KEY=$( { echo "$KEY"; declare -f build_$n unpack patches
+             [ -n "$g" ] && cat "$PATCHES"/$g 2>/dev/null
+             case $n in unittests) echo "$UNIT_TESTS" ;;
+                        pack) echo "$SHARE_DROP $BINS"; declare -f fetch ;; esac
+             ls -l "$SRC" | awk '{print $5, $9}'; } | sha256sum | cut -c1-16)
+    if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$KEY" ]; then
+        echo "== $n: up to date"
+        return
+    fi
+    rm -f "$stamp"
+    step "$n (log: $LOGS/$n.log)"
+    local t0=$(date +%s)
+    # the whole step (configure probes compile too) holds the build lock
+    if ! ( exec 9>>"$LOCK"; flock 9; renice -n 10 $BASHPID > /dev/null
+           build_$n ) > "$LOGS/$n.log" 2>&1; then
+        tail -30 "$LOGS/$n.log"
+        die "$n failed, see $LOGS/$n.log"
+    fi
+    echo "$KEY" > "$stamp"
+    echo "   $n: $(( $(date +%s) - t0 )) s"
+}
+
+run libffi
+run pcre2
+run glib '01??-*.patch'
+run pixman
+run slirp
+run qemu '00??-*.patch'
+run unittests
+run pack
+ls -l "$OUT"

@@ -1,0 +1,14 @@
+util/meson.build: link oslib-posix with libutil on DragonFly as on FreeBSD.
+From DeltaPorts emulators/qemu/dragonfly/patch-util_meson.build.
+
+--- a/util/meson.build	2026-11-23 21:49:52.386185574 -0500
++++ b/util/meson.build	2026-11-23 21:49:52.432156398 -0500
+@@ -13,7 +13,7 @@
+   util_ss.add(files('event_notifier-posix.c'))
+   util_ss.add(files('mmap-alloc.c'))
+   freebsd_dep = []
+-  if host_os == 'freebsd'
++  if host_os in ['freebsd', 'dragonfly']
+     freebsd_dep = util
+   endif
+   util_ss.add(files('oslib-posix.c'), freebsd_dep)

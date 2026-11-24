@@ -304,3 +304,46 @@ The coordinator puts these in every agent prompt.
   - Gotcha: after a config change, `bin/arm-kbuild` must run `depend`
     before `all` (`-n … depend`, then the deploy). An `all`-only run races
     the forwarding headers and `assym.s`.
+- 2026-11-23, agent A: **T0 passes.**
+  - `bin/arm-qemu` builds QEMU **9.2.4** (the latest 9.2 point release) with
+    libffi 3.4.6, pcre2 10.43 (same flags as the runtime, so both tarballs'
+    `libpcre2-8.so.0` are interchangeable), glib 2.80.5, pixman 0.44.2
+    (`a64-neon` on) and libslirp 4.9.1. It packs
+    `tools/ports/qemu-pi/qemu-aarch64-dragonfly.tgz`: 17.7 MB, of which the
+    two 64 MB edk2 aarch64 images are 134 MB unpacked (mind the SD root).
+  - Clean build ≈ 15 min at `-j2` (QEMU 12 min); a no-change rerun takes
+    1 s. Each step is stamped with a key over its recipe, sources, patches
+    and the previous step's key.
+  - All binaries are AArch64 with RUNPATH `/usr/local/lib:/usr/lib/gcc80`
+    (clang's DragonFly driver adds the second). NEEDED entries outside
+    `/usr/local/lib` are only base libs: `libc.so.8`, `libm.so.4`,
+    `libz.so.3`, `libutil.so.4`, `libpam.so.3`.
+  - The T2 unit tests are in `tools/ports/qemu-pi/unit-tests/`. They need the
+    tarball's libraries installed.
+  - Changes from §3:
+    - `xpkg-config` sets `PKG_CONFIG_SYSROOT_DIR` to the stage, so the `.pc`
+      files' `/usr/local` paths resolve into it. zlib gets a hand-written
+      `.pc` (`-lz` from the sysroot).
+    - Meson builds use `-Db_lundef=false`: DragonFly's `environ` is in
+      `crt1.o`, so `libglib` can't link with `--no-undefined`.
+    - glib's libintl is the pinned `proxy-libintl` subproject, linked in
+      statically, because the sysroot has no libintl.
+    - The 9.2.4 tarball has no `subprojects/dtc`, so dtc 1.7.2 is fetched
+      and linked in statically (patch 0010).
+    - Extra `--disable-*` flags so nothing is picked up by accident: gio,
+      gnutls/nettle/gcrypt, zstd/lzo/snappy/bzip2, libssh, curl, libusb,
+      usb-redir, smartcard, iscsi/nfs, nvmm/kvm/xen and the guest agent.
+      Also `--disable-stack-protector` (as DPorts does) and
+      `--audio-drv-list=`. PAM is detected, hence `libpam.so.3`.
+    - `cpuinfo-aarch64.c` needs no code. DragonFly has no `elf_aux_info`, so
+      nothing is probed and TCG uses the ARMv8.0 baseline; patch 0005 only
+      documents this. `cutils.c` now finds the executable's directory
+      through `KERN_PROC_PATHNAME`, and the firmware lookup is relative to
+      it (0006).
+  - To test first on the Pi:
+    - **RWX code buffer.** split-wx needs memfd, which DragonFly lacks, so
+      TCG maps its buffer `PROT_READ|WRITE|EXEC`. If the kernel refuses,
+      every start fails in `tcg_region_init`. The fix would be a
+      `shm_open(SHM_ANON)` fallback in `util/memfd.c`.
+    - `test-coroutine`, which exercises the DPorts signal-mask workaround.
+    - Firmware lookup (`-L help`; edk2 pflash by bare name).

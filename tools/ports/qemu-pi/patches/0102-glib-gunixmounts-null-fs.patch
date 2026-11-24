@@ -1,0 +1,13 @@
+glib gio: DragonFly's nullfs reports f_fstypename "null"; treat it as a
+system fs.  From DeltaPorts devel/glib20/dragonfly/patch-gio_gunixmounts.c.
+
+--- a/gio/gunixmounts.c	2024-08-26 06:15:22.000000000 -0400
++++ b/gio/gunixmounts.c	2026-11-23 21:49:36.757148129 -0500
+@@ -343,6 +343,7 @@
+     "mqueue",
+     "ncpfs",
+     "nfsd",
++    "null",
+     "nullfs",
+     "ocfs2",
+     "overlay",

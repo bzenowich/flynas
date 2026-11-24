@@ -1,0 +1,21 @@
+cpuinfo-aarch64: document the DragonFly case.  No AT_HWCAP, no user-visible
+ID registers: TCG uses the ARMv8.0 baseline (exact for the Pi 4's A72).
+
+--- a/util/cpuinfo-aarch64.c	2026-11-23 21:49:52.401167169 -0500
++++ b/util/cpuinfo-aarch64.c	2026-11-23 21:49:52.433453851 -0500
+@@ -111,6 +111,15 @@
+         }
+     }
+ #endif
++#ifdef __DragonFly__
++    /*
++     * DragonFly arm64 has no AT_HWCAP (no elf_aux_info) and does not
++     * export the ID_AA64* registers to user mode, so assume the ARMv8.0
++     * baseline: no LSE, LSE2, AES, PMULL or BTI.  This is exact for the
++     * Cortex-A72 in the Raspberry Pi 4 (BCM2711 has no crypto extension)
++     * and safe everywhere else; TCG then emits only v8.0 instructions.
++     */
++#endif
+ 
+     cpuinfo = info;
+     return info;

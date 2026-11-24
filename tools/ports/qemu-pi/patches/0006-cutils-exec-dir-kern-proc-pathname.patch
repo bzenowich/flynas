@@ -1,0 +1,27 @@
+cutils: find the executable's directory with KERN_PROC_PATHNAME on
+DragonFly as on FreeBSD (firmware lookup is relative to it).
+
+--- a/util/cutils.c	2026-11-23 22:03:50.548838659 -0500
++++ b/util/cutils.c	2026-11-23 22:03:50.568853637 -0500
+@@ -31,7 +31,7 @@
+ #include <sys/user.h>
+ #endif
+ 
+-#ifdef __NetBSD__
++#if defined(__NetBSD__) || defined(__DragonFly__)
+ #include <sys/sysctl.h>
+ #endif
+ 
+@@ -1087,10 +1087,10 @@
+             p = buf;
+         }
+     }
+-#elif defined(__FreeBSD__) \
++#elif defined(__FreeBSD__) || defined(__DragonFly__) \
+       || (defined(__NetBSD__) && defined(KERN_PROC_PATHNAME))
+     {
+-#if defined(__FreeBSD__)
++#if defined(__FreeBSD__) || defined(__DragonFly__)
+         static int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+ #else
+         static int mib[4] = {CTL_KERN, KERN_PROC_ARGS, -1, KERN_PROC_PATHNAME};

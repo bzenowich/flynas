@@ -1,0 +1,26 @@
+coroutine-ucontext: DragonFly's makecontext enters the new context with all
+signals blocked; save the mask in the trampoline's sigsetjmp so the
+siglongjmp back restores it.  From DeltaPorts
+emulators/qemu/dragonfly/patch-util_coroutine-ucontext.c, made DragonFly-only.
+
+--- a/util/coroutine-ucontext.c	2026-11-23 21:49:52.397185600 -0500
++++ b/util/coroutine-ucontext.c	2026-11-23 21:49:52.433208313 -0500
+@@ -159,8 +159,18 @@
+     self = arg.p;
+     co = &self->base;
+ 
++    /*
++     * Save the signal mask in this sigsetjmp: makecontext on DragonFly
++     * leaves all signals blocked when the new context is entered with
++     * swapcontext, so have the siglongjmp that brings us back from
++     * qemu_coroutine_new() restore the caller's mask.
++     */
+     /* Initialize longjmp environment and switch back the caller */
++#ifdef __DragonFly__
++    if (!sigsetjmp(self->env, 1)) {
++#else
+     if (!sigsetjmp(self->env, 0)) {
++#endif
+         CoroutineUContext *leaderp = get_ptr_leader();
+ 
+         start_switch_fiber_asan(&fake_stack_save,

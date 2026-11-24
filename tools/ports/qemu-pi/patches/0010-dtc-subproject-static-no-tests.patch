@@ -1,0 +1,18 @@
+dtc 1.7.2 (fetched by arm-qemu into subprojects/dtc; the 9.2.4 tarball has
+none).  QEMU asks for default_library=static, but 1.7.2 builds both and
+links the shared libfdt unless static-build is set: set it, so QEMU
+links libfdt statically.  Don't build dtc's tests either: with
+tools=false their meson.build references the undefined util_dep.
+
+--- a/subprojects/dtc/meson_options.txt	2026-11-23 22:15:12.670635514 -0500
++++ b/subprojects/dtc/meson_options.txt	2026-11-23 22:15:12.691072722 -0500
+@@ -8,7 +8,7 @@
+        description: 'Valgrind support')
+ option('python', type: 'feature', value: 'auto',
+        description: 'Build pylibfdt Python library')
+-option('static-build', type: 'boolean', value: false,
++option('static-build', type: 'boolean', value: true,
+        description: 'Build static binaries')
+-option('tests', type: 'boolean', value: true,
++option('tests', type: 'boolean', value: false,
+        description: 'Build tests')

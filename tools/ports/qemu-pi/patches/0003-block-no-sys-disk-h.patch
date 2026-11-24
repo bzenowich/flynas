@@ -1,0 +1,14 @@
+block.c: DragonFly's <sys/disk.h> is not FreeBSD's DIOCG* header; skip it.
+From DeltaPorts emulators/qemu/dragonfly/patch-block.c.
+
+--- a/block.c	2026-11-23 21:49:52.391185586 -0500
++++ b/block.c	2026-11-23 21:49:52.432918024 -0500
+@@ -57,7 +57,7 @@
+ #ifdef CONFIG_BSD
+ #include <sys/ioctl.h>
+ #include <sys/queue.h>
+-#if defined(HAVE_SYS_DISK_H)
++#if defined(HAVE_SYS_DISK_H) && !defined(__DragonFly__)
+ #include <sys/disk.h>
+ #endif
+ #endif
