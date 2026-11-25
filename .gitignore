@@ -9,6 +9,7 @@ ui/reference/
 !tools/llvm/
 !tools/nvmm-test/
 tools/nvmm-test/s2test
+tools/nvmm-test/libtest
 logs/
 /console.log
 /serial-in.sock

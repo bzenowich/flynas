@@ -1,0 +1,1148 @@
+NVMM accelerator for aarch64 hosts (DragonFly arm64 NVMM, stage A).
+target/arm/nvmm/nvmm.c follows target/i386/nvmm (accel, memory listener)
+and target/arm/hvf (run loop, PSCI, WFI, vtimer).  virt: GICv2 only, no
+PMU, no EL2/EL3/MTE, PA bits clamped to the kernel's IPA width.  See
+dfly/docs/hypervisor.md §3.6 and §7 (P4).
+
+--- a/meson.build
++++ b/meson.build
+@@ -287,7 +287,8 @@
+ 
+ if cpu in ['aarch64']
+   accelerator_targets += {
+-    'CONFIG_HVF': ['aarch64-softmmu']
++    'CONFIG_HVF': ['aarch64-softmmu'],
++    'CONFIG_NVMM': ['aarch64-softmmu'],
+   }
+ endif
+ 
+--- a/target/arm/meson.build
++++ b/target/arm/meson.build
+@@ -29,6 +29,7 @@
+ arm_user_ss = ss.source_set()
+ 
+ subdir('hvf')
++subdir('nvmm')
+ 
+ if 'CONFIG_TCG' in config_all_accel
+    subdir('tcg')
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -43,6 +43,7 @@
+ #endif /* !CONFIG_USER_ONLY */
+ #include "sysemu/tcg.h"
+ #include "sysemu/qtest.h"
++#include "sysemu/nvmm.h"
+ #include "sysemu/hw_accel.h"
+ #include "kvm_arm.h"
+ #include "disas/capstone.h"
+@@ -1538,8 +1539,8 @@
+     cpu->psci_version = QEMU_PSCI_VERSION_0_1; /* By default assume PSCI v0.1 */
+     cpu->kvm_target = QEMU_KVM_ARM_TARGET_NONE;
+ 
+-    if (tcg_enabled() || hvf_enabled()) {
+-        /* TCG and HVF implement PSCI 1.1 */
++    if (tcg_enabled() || hvf_enabled() || nvmm_enabled()) {
++        /* TCG, HVF and NVMM implement PSCI 1.1 */
+         cpu->psci_version = QEMU_PSCI_VERSION_1_1;
+     }
+ }
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -49,6 +49,8 @@
+ #include "sysemu/tcg.h"
+ #include "sysemu/kvm.h"
+ #include "sysemu/hvf.h"
++#include "sysemu/nvmm.h"
++#include "target/arm/nvmm/nvmm_arm.h"
+ #include "sysemu/qtest.h"
+ #include "hw/loader.h"
+ #include "qapi/error.h"
+@@ -2004,6 +2006,9 @@
+         /* KVM w/o kernel irqchip can only deal with GICv2 */
+         gics_supported |= VIRT_GIC_VERSION_2_MASK;
+         accel_name = "KVM with kernel-irqchip=off";
++    } else if (nvmm_enabled()) {
++        /* NVMM stage A: QEMU's GICv2 model, no system-register GIC. */
++        gics_supported |= VIRT_GIC_VERSION_2_MASK;
+     } else if (tcg_enabled() || hvf_enabled() || qtest_enabled())  {
+         gics_supported |= VIRT_GIC_VERSION_2_MASK;
+         if (module_object_class_by_name("arm-gicv3")) {
+@@ -2131,6 +2136,10 @@
+         armcpu = ARM_CPU(cpuobj);
+ 
+         pa_bits = arm_pamax(armcpu);
++        if (nvmm_enabled()) {
++            /* Stage 2 covers only the IPA width the kernel gives us. */
++            pa_bits = MIN(pa_bits, nvmm_arm_get_ipa_bits());
++        }
+ 
+         object_unref(cpuobj);
+ 
+@@ -2201,21 +2210,21 @@
+         exit(1);
+     }
+ 
+-    if (vms->secure && (kvm_enabled() || hvf_enabled())) {
++    if (vms->secure && (kvm_enabled() || hvf_enabled() || nvmm_enabled())) {
+         error_report("mach-virt: %s does not support providing "
+                      "Security extensions (TrustZone) to the guest CPU",
+                      current_accel_name());
+         exit(1);
+     }
+ 
+-    if (vms->virt && (kvm_enabled() || hvf_enabled())) {
++    if (vms->virt && (kvm_enabled() || hvf_enabled() || nvmm_enabled())) {
+         error_report("mach-virt: %s does not support providing "
+                      "Virtualization extensions to the guest CPU",
+                      current_accel_name());
+         exit(1);
+     }
+ 
+-    if (vms->mte && hvf_enabled()) {
++    if (vms->mte && (hvf_enabled() || nvmm_enabled())) {
+         error_report("mach-virt: %s does not support providing "
+                      "MTE to the guest CPU",
+                      current_accel_name());
+@@ -2263,7 +2272,9 @@
+             object_property_set_bool(cpuobj, "kvm-steal-time", false, NULL);
+         }
+ 
+-        if (vmc->no_pmu && object_property_find(cpuobj, "pmu")) {
++        /* NVMM traps the PMU and does not emulate it. */
++        if ((vmc->no_pmu || nvmm_enabled()) &&
++            object_property_find(cpuobj, "pmu")) {
+             object_property_set_bool(cpuobj, "pmu", false, NULL);
+         }
+ 
+--- /dev/null
++++ b/target/arm/nvmm/meson.build
+@@ -0,0 +1,2 @@
++arm_system_ss.add(when: 'CONFIG_NVMM', if_true: files('nvmm.c'))
++arm_system_ss.add(when: 'CONFIG_NVMM', if_true: nvmm)
+--- /dev/null
++++ b/target/arm/nvmm/nvmm_arm.h
+@@ -0,0 +1,20 @@
++/*
++ * NVMM accelerator for aarch64: what the board code needs.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++#ifndef TARGET_ARM_NVMM_ARM_H
++#define TARGET_ARM_NVMM_ARM_H
++
++#ifdef CONFIG_NVMM
++/* Guest physical address bits the kernel's stage 2 covers. */
++int nvmm_arm_get_ipa_bits(void);
++#else
++static inline int nvmm_arm_get_ipa_bits(void)
++{
++    return 64;
++}
++#endif
++
++#endif
+--- /dev/null
++++ b/target/arm/nvmm/nvmm.c
+@@ -0,0 +1,1000 @@
++/*
++ * NVMM accelerator for aarch64 (DragonFly's arm64 NVMM backend).
++ *
++ * Copyright (c) 2018-2019 Maxime Villard, All rights reserved (the x86
++ * accelerator this follows: target/i386/nvmm).
++ * The run loop, PSCI and WFI handling follow target/arm/hvf/hvf.c.
++ *
++ * Stage A (dfly/docs/hypervisor.md §3.5): the GIC is QEMU's GICv2 model,
++ * its MMIO traps like any device; the CPU's IRQ/FIQ lines become the
++ * vCPU's virtual IRQ/FIQ (HCR_EL2.VI/VF).  The guest's virtual timer runs
++ * on the hardware: the kernel exits with VTIMER when it fires and keeps
++ * it masked while the line is up, and the line follows the timer's level
++ * on every exit after that.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "qemu/accel.h"
++#include "qemu/guest-random.h"
++#include "qapi/error.h"
++#include "migration/blocker.h"
++#include "exec/address-spaces.h"
++#include "hw/core/cpu.h"
++#include "sysemu/accel-ops.h"
++#include "sysemu/cpus.h"
++#include "sysemu/hw_accel.h"
++#include "hw/irq.h"
++#include "sysemu/runstate.h"
++#include "sysemu/nvmm.h"
++#include "cpu.h"
++#include "internals.h"
++#include "arm-powerctl.h"
++#include "target/arm/multiprocessing.h"
++#include "nvmm_arm.h"
++
++#include <nvmm.h>
++
++struct AccelCPUState {
++    struct nvmm_vcpu vcpu;
++    bool dirty;             /* env is newer than the kernel's state */
++    bool was_halted;        /* last exec returned EXCP_HLT (CPU off) */
++    bool irq, fiq;          /* lines as last given to the kernel */
++    bool vtimer_masked;     /* as of the last exit */
++    /* EL1 registers QEMU models as constants. */
++    uint64_t afsr0, afsr1, amair;
++};
++
++static bool nvmm_allowed;
++static struct nvmm_capability nvmm_cap;
++static struct nvmm_machine nvmm_mach;
++static uint64_t nvmm_voff;              /* the machine's CNTVOFF */
++static Error *nvmm_migration_blocker;
++
++int nvmm_enabled(void)
++{
++    return nvmm_allowed;
++}
++
++int nvmm_arm_get_ipa_bits(void)
++{
++    return nvmm_cap.arch.ipa_bits;
++}
++
++/* ------------------------------------------------------------------------ */
++/* State */
++
++static void nvmm_set_registers(CPUState *cpu)
++{
++    ARMCPU *arm_cpu = ARM_CPU(cpu);
++    CPUARMState *env = &arm_cpu->env;
++    AccelCPUState *qcpu = cpu->accel;
++    struct nvmm_vcpu *vcpu = &qcpu->vcpu;
++    struct nvmm_aarch64_state *st = vcpu->state;
++    uint64_t *sr = st->sysregs;
++    int i;
++
++    /* Fill every field we commit, so no getstate is needed first. */
++    aarch64_save_sp(env, arm_current_el(env));
++    for (i = 0; i < 31; i++) {
++        st->gprs[i] = env->xregs[i];
++    }
++    st->pc = env->pc;
++    st->pstate = pstate_read(env);
++
++    sr[NVMM_AARCH64_SYS_SCTLR] = env->cp15.sctlr_el[1];
++    sr[NVMM_AARCH64_SYS_CPACR] = env->cp15.cpacr_el1;
++    sr[NVMM_AARCH64_SYS_TTBR0] = env->cp15.ttbr0_el[1];
++    sr[NVMM_AARCH64_SYS_TTBR1] = env->cp15.ttbr1_el[1];
++    sr[NVMM_AARCH64_SYS_TCR] = env->cp15.tcr_el[1];
++    sr[NVMM_AARCH64_SYS_ESR] = env->cp15.esr_el[1];
++    sr[NVMM_AARCH64_SYS_AFSR0] = qcpu->afsr0;
++    sr[NVMM_AARCH64_SYS_AFSR1] = qcpu->afsr1;
++    sr[NVMM_AARCH64_SYS_FAR] = env->cp15.far_el[1];
++    sr[NVMM_AARCH64_SYS_MAIR] = env->cp15.mair_el[1];
++    sr[NVMM_AARCH64_SYS_VBAR] = env->cp15.vbar_el[1];
++    sr[NVMM_AARCH64_SYS_CONTEXTIDR] = env->cp15.contextidr_el[1];
++    sr[NVMM_AARCH64_SYS_AMAIR] = qcpu->amair;
++    sr[NVMM_AARCH64_SYS_CNTKCTL] = env->cp15.c14_cntkctl;
++    sr[NVMM_AARCH64_SYS_PAR] = env->cp15.par_el[1];
++    sr[NVMM_AARCH64_SYS_TPIDR_EL1] = env->cp15.tpidr_el[1];
++    sr[NVMM_AARCH64_SYS_SP_EL1] = env->sp_el[1];
++    sr[NVMM_AARCH64_SYS_ELR_EL1] = env->elr_el[1];
++    sr[NVMM_AARCH64_SYS_SPSR_EL1] = env->banked_spsr[BANK_SVC];
++    sr[NVMM_AARCH64_SYS_SP_EL0] = env->sp_el[0];
++    sr[NVMM_AARCH64_SYS_TPIDR_EL0] = env->cp15.tpidr_el[0];
++    sr[NVMM_AARCH64_SYS_TPIDRRO_EL0] = env->cp15.tpidrro_el[0];
++    sr[NVMM_AARCH64_SYS_CSSELR] = env->cp15.csselr_el[1];
++    sr[NVMM_AARCH64_SYS_MDSCR] = env->cp15.mdscr_el1;
++    st->mpidr = arm_cpu->mp_affinity;
++
++    for (i = 0; i < 32; i++) {
++        st->fpu.v[i][0] = env->vfp.zregs[i].d[0];
++        st->fpu.v[i][1] = env->vfp.zregs[i].d[1];
++    }
++    st->fpu.fpcr = vfp_get_fpcr(env);
++    st->fpu.fpsr = vfp_get_fpsr(env);
++
++    st->timer.ctl = env->cp15.c14_timer[GTIMER_VIRT].ctl;
++    st->timer.cval = env->cp15.c14_timer[GTIMER_VIRT].cval;
++    st->timer.voff = nvmm_voff;     /* one virtual count for all vCPUs */
++
++    if (nvmm_vcpu_setstate(&nvmm_mach, vcpu, NVMM_AARCH64_STATE_GPRS |
++        NVMM_AARCH64_STATE_SYSREGS | NVMM_AARCH64_STATE_FPU |
++        NVMM_AARCH64_STATE_TIMER) == -1) {
++        error_report("NVMM: setstate: %s", strerror(errno));
++        abort();
++    }
++}
++
++static void nvmm_get_registers(CPUState *cpu)
++{
++    ARMCPU *arm_cpu = ARM_CPU(cpu);
++    CPUARMState *env = &arm_cpu->env;
++    AccelCPUState *qcpu = cpu->accel;
++    struct nvmm_vcpu *vcpu = &qcpu->vcpu;
++    struct nvmm_aarch64_state *st = vcpu->state;
++    uint64_t *sr = st->sysregs;
++    int i;
++
++    if (nvmm_vcpu_getstate(&nvmm_mach, vcpu, NVMM_AARCH64_STATE_GPRS |
++        NVMM_AARCH64_STATE_SYSREGS | NVMM_AARCH64_STATE_FPU |
++        NVMM_AARCH64_STATE_TIMER) == -1) {
++        error_report("NVMM: getstate: %s", strerror(errno));
++        abort();
++    }
++
++    env->aarch64 = 1;
++    for (i = 0; i < 31; i++) {
++        env->xregs[i] = st->gprs[i];
++    }
++    env->pc = st->pc;
++
++    env->cp15.sctlr_el[1] = sr[NVMM_AARCH64_SYS_SCTLR];
++    env->cp15.cpacr_el1 = sr[NVMM_AARCH64_SYS_CPACR];
++    env->cp15.ttbr0_el[1] = sr[NVMM_AARCH64_SYS_TTBR0];
++    env->cp15.ttbr1_el[1] = sr[NVMM_AARCH64_SYS_TTBR1];
++    env->cp15.tcr_el[1] = sr[NVMM_AARCH64_SYS_TCR];
++    env->cp15.esr_el[1] = sr[NVMM_AARCH64_SYS_ESR];
++    qcpu->afsr0 = sr[NVMM_AARCH64_SYS_AFSR0];
++    qcpu->afsr1 = sr[NVMM_AARCH64_SYS_AFSR1];
++    env->cp15.far_el[1] = sr[NVMM_AARCH64_SYS_FAR];
++    env->cp15.mair_el[1] = sr[NVMM_AARCH64_SYS_MAIR];
++    env->cp15.vbar_el[1] = sr[NVMM_AARCH64_SYS_VBAR];
++    env->cp15.contextidr_el[1] = sr[NVMM_AARCH64_SYS_CONTEXTIDR];
++    qcpu->amair = sr[NVMM_AARCH64_SYS_AMAIR];
++    env->cp15.c14_cntkctl = sr[NVMM_AARCH64_SYS_CNTKCTL];
++    env->cp15.par_el[1] = sr[NVMM_AARCH64_SYS_PAR];
++    env->cp15.tpidr_el[1] = sr[NVMM_AARCH64_SYS_TPIDR_EL1];
++    env->sp_el[1] = sr[NVMM_AARCH64_SYS_SP_EL1];
++    env->elr_el[1] = sr[NVMM_AARCH64_SYS_ELR_EL1];
++    env->banked_spsr[BANK_SVC] = sr[NVMM_AARCH64_SYS_SPSR_EL1];
++    env->sp_el[0] = sr[NVMM_AARCH64_SYS_SP_EL0];
++    env->cp15.tpidr_el[0] = sr[NVMM_AARCH64_SYS_TPIDR_EL0];
++    env->cp15.tpidrro_el[0] = sr[NVMM_AARCH64_SYS_TPIDRRO_EL0];
++    env->cp15.csselr_el[1] = sr[NVMM_AARCH64_SYS_CSSELR];
++    env->cp15.mdscr_el1 = sr[NVMM_AARCH64_SYS_MDSCR];
++
++    for (i = 0; i < 32; i++) {
++        env->vfp.zregs[i].d[0] = st->fpu.v[i][0];
++        env->vfp.zregs[i].d[1] = st->fpu.v[i][1];
++    }
++    vfp_set_fpcr(env, st->fpu.fpcr);
++    vfp_set_fpsr(env, st->fpu.fpsr);
++
++    env->cp15.c14_timer[GTIMER_VIRT].ctl = st->timer.ctl;
++    env->cp15.c14_timer[GTIMER_VIRT].cval = st->timer.cval;
++    env->cp15.cntvoff_el2 = st->timer.voff;
++
++    /* pstate last: it picks the EL that xregs[31] mirrors. */
++    pstate_write(env, st->pstate);
++    aarch64_restore_sp(env, arm_current_el(env));
++}
++
++/* Flush env to the kernel before an exit handler edits the kernel state. */
++static void nvmm_flush(CPUState *cpu)
++{
++    if (cpu->accel->dirty) {
++        nvmm_set_registers(cpu);
++        cpu->accel->dirty = false;
++    }
++}
++
++static struct nvmm_aarch64_state *nvmm_gprs(CPUState *cpu)
++{
++    struct nvmm_vcpu *vcpu = &cpu->accel->vcpu;
++
++    nvmm_flush(cpu);
++    if (nvmm_vcpu_getstate(&nvmm_mach, vcpu, NVMM_AARCH64_STATE_GPRS) == -1) {
++        error_report("NVMM: getstate: %s", strerror(errno));
++        abort();
++    }
++    return vcpu->state;
++}
++
++static void nvmm_gprs_done(CPUState *cpu)
++{
++    nvmm_vcpu_setstate(&nvmm_mach, &cpu->accel->vcpu,
++                       NVMM_AARCH64_STATE_GPRS);
++}
++
++/* ------------------------------------------------------------------------ */
++/* Exits */
++
++static void nvmm_inject_undef(CPUState *cpu)
++{
++    struct nvmm_vcpu *vcpu = &cpu->accel->vcpu;
++
++    nvmm_flush(cpu);
++    memset(vcpu->event, 0, sizeof(*vcpu->event));
++    vcpu->event->type = NVMM_VCPU_EVENT_EXCP;
++    vcpu->event->u.excp.esr = 0x2000000;        /* EC 0 (unknown), IL */
++    nvmm_vcpu_inject(&nvmm_mach, vcpu);
++}
++
++static void nvmm_mem_callback(struct nvmm_mem *mem)
++{
++    address_space_rw(&address_space_memory, mem->gpa, MEMTXATTRS_UNSPECIFIED,
++                     mem->data, mem->size, mem->write);
++}
++
++static const struct nvmm_assist_callbacks nvmm_callbacks = {
++    .io = NULL,
++    .mem = nvmm_mem_callback,
++};
++
++static int nvmm_handle_mem(CPUState *cpu, struct nvmm_vcpu_exit *exit)
++{
++    struct nvmm_vcpu *vcpu = &cpu->accel->vcpu;
++    uint64_t esr = exit->u.mem.esr;
++    struct nvmm_aarch64_state *st;
++
++    if (esr & (1u << 8)) {
++        /* Cache maintenance on a device: nothing is cached. */
++        st = nvmm_gprs(cpu);
++        st->pc += 4;
++        nvmm_gprs_done(cpu);
++        return 0;
++    }
++    nvmm_flush(cpu);
++    if (nvmm_assist_mem(&nvmm_mach, vcpu) == -1) {
++        error_report("NVMM: MMIO at gpa 0x%" PRIx64 " va 0x%" PRIx64
++                     " pc 0x%" PRIx64 " esr 0x%" PRIx64 " not emulated: %s",
++                     exit->u.mem.gpa, exit->u.mem.far, exit->exitstate.pc,
++                     esr, strerror(errno));
++        nvmm_vcpu_dump(&nvmm_mach, vcpu);
++        return -1;
++    }
++    if (cpu->accel->dirty) {
++        /*
++         * The device callback synchronized the CPU (virtio-pci does,
++         * on a device_status write): env was copied before the assist
++         * advanced PC and loaded the register, and the next flush would
++         * write it back and replay the access.  Every segment is cached
++         * now, so this costs no ioctl.
++         */
++        nvmm_get_registers(cpu);
++    }
++    return 0;
++}
++
++/* ESR_EL2 ISS of a trapped MSR/MRS (EC 0x18). */
++#define SR_OP0(e)   (((e) >> 20) & 3)
++#define SR_OP2(e)   (((e) >> 17) & 7)
++#define SR_OP1(e)   (((e) >> 14) & 7)
++#define SR_CRN(e)   (((e) >> 10) & 15)
++#define SR_RT(e)    (((e) >> 5) & 31)
++#define SR_CRM(e)   (((e) >> 1) & 15)
++#define SR_READ(e)  ((e) & 1)
++#define SR(op0, op1, crn, crm, op2) \
++    (((op0) << 20) | ((op2) << 17) | ((op1) << 14) | ((crn) << 10) | \
++     ((crm) << 1))
++#define SR_KEY(e)   ((e) & 0x3ffc1e)
++#define SR_CNTPCT_EL0   SR(3, 3, 14, 0, 1)
++
++/*
++ * The system registers the kernel hands up: the debug and PMU blocks
++ * (MDCR_EL2 traps them; there is no debug or PMU emulation, so they read
++ * as zero and ignore writes, which is what an absent PMU looks like to a
++ * guest that probes it), the physical timer (CNTP_*: RAZ/WI, guests at
++ * EL1 use the virtual one) and IMPLEMENTATION DEFINED registers (UNDEF).
++ */
++static int nvmm_handle_sysreg(CPUState *cpu, struct nvmm_vcpu_exit *exit)
++{
++    uint64_t esr = exit->u.sysreg.esr;
++    struct nvmm_aarch64_state *st;
++    uint64_t val = 0;
++    bool ok;
++
++    if (SR_KEY(esr) == SR_CNTPCT_EL0) {
++        val = exit->exitstate.cntvct + nvmm_voff;
++        ok = true;
++    } else if (SR_OP0(esr) == 2) {
++        ok = true;                              /* debug, trace */
++    } else if (SR_OP0(esr) == 3 && SR_OP1(esr) == 3 &&
++               ((SR_CRN(esr) == 9 && SR_CRM(esr) >= 12) ||
++                (SR_CRN(esr) == 14 && SR_CRM(esr) >= 8))) {
++        ok = true;                              /* PMU */
++    } else if (SR_OP0(esr) == 3 && SR_OP1(esr) == 3 &&
++               SR_CRN(esr) == 14 && SR_CRM(esr) == 2) {
++        ok = true;                              /* CNTP_* */
++    } else if (SR_OP0(esr) == 3 && SR_OP1(esr) == 0 &&
++               SR_CRN(esr) == 9 && SR_CRM(esr) >= 12) {
++        ok = true;                              /* PMSCR etc. (SPE) */
++    } else {
++        ok = false;
++    }
++
++    if (!ok) {
++        warn_report_once("NVMM: system register op0 %u op1 %u CRn %u CRm %u "
++                         "op2 %u (%s) at pc 0x%" PRIx64 ": UNDEF",
++                         (unsigned)SR_OP0(esr), (unsigned)SR_OP1(esr),
++                         (unsigned)SR_CRN(esr), (unsigned)SR_CRM(esr),
++                         (unsigned)SR_OP2(esr),
++                         SR_READ(esr) ? "read" : "write", exit->exitstate.pc);
++        nvmm_inject_undef(cpu);
++        return 0;
++    }
++    st = nvmm_gprs(cpu);
++    if (SR_READ(esr) && SR_RT(esr) != 31) {
++        st->gprs[SR_RT(esr)] = val;
++    }
++    st->pc += 4;
++    nvmm_gprs_done(cpu);
++    return 0;
++}
++
++static void nvmm_psci_cpu_off(ARMCPU *arm_cpu)
++{
++    int32_t ret = arm_set_cpu_off(arm_cpu_mp_affinity(arm_cpu));
++    assert(ret == QEMU_ARM_POWERCTL_RET_SUCCESS);
++}
++
++/* PSCI over HVC; env is synchronized.  False: not a PSCI call. */
++static bool nvmm_handle_psci_call(CPUState *cpu)
++{
++    ARMCPU *arm_cpu = ARM_CPU(cpu);
++    CPUARMState *env = &arm_cpu->env;
++    uint64_t param[4] = {
++        env->xregs[0], env->xregs[1], env->xregs[2], env->xregs[3]
++    };
++    CPUState *target_cpu_state;
++    int32_t ret = 0;
++
++    switch (param[0]) {
++    case QEMU_PSCI_0_2_FN_PSCI_VERSION:
++        ret = QEMU_PSCI_VERSION_1_1;
++        break;
++    case QEMU_PSCI_0_2_FN_MIGRATE_INFO_TYPE:
++        ret = QEMU_PSCI_0_2_RET_TOS_MIGRATION_NOT_REQUIRED;
++        break;
++    case QEMU_PSCI_0_2_FN_AFFINITY_INFO:
++    case QEMU_PSCI_0_2_FN64_AFFINITY_INFO:
++        if (param[2] == 0) {
++            target_cpu_state = arm_get_cpu_by_id(param[1]);
++            if (!target_cpu_state) {
++                ret = QEMU_PSCI_RET_INVALID_PARAMS;
++                break;
++            }
++            ret = ARM_CPU(target_cpu_state)->power_state;
++        } else {
++            ret = 0;        /* above level 0 everything is on */
++        }
++        break;
++    case QEMU_PSCI_0_2_FN_SYSTEM_RESET:
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++        nvmm_psci_cpu_off(arm_cpu);
++        break;
++    case QEMU_PSCI_0_2_FN_SYSTEM_OFF:
++        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
++        nvmm_psci_cpu_off(arm_cpu);
++        break;
++    case QEMU_PSCI_0_1_FN_CPU_ON:
++    case QEMU_PSCI_0_2_FN_CPU_ON:
++    case QEMU_PSCI_0_2_FN64_CPU_ON:
++        ret = arm_set_cpu_on(param[1], param[2], param[3], 1, true);
++        break;
++    case QEMU_PSCI_0_1_FN_CPU_OFF:
++    case QEMU_PSCI_0_2_FN_CPU_OFF:
++        nvmm_psci_cpu_off(arm_cpu);
++        break;
++    case QEMU_PSCI_0_1_FN_CPU_SUSPEND:
++    case QEMU_PSCI_0_2_FN_CPU_SUSPEND:
++    case QEMU_PSCI_0_2_FN64_CPU_SUSPEND:
++        /* Standby only: return at once, as a spurious wakeup may. */
++        ret = (param[1] & 0xfffe0000) ? QEMU_PSCI_RET_INVALID_PARAMS : 0;
++        break;
++    case QEMU_PSCI_0_1_FN_MIGRATE:
++    case QEMU_PSCI_0_2_FN_MIGRATE:
++        ret = QEMU_PSCI_RET_NOT_SUPPORTED;
++        break;
++    case QEMU_PSCI_1_0_FN_PSCI_FEATURES:
++        switch (param[1]) {
++        case QEMU_PSCI_0_2_FN_PSCI_VERSION:
++        case QEMU_PSCI_0_2_FN_MIGRATE_INFO_TYPE:
++        case QEMU_PSCI_0_2_FN_AFFINITY_INFO:
++        case QEMU_PSCI_0_2_FN64_AFFINITY_INFO:
++        case QEMU_PSCI_0_2_FN_SYSTEM_RESET:
++        case QEMU_PSCI_0_2_FN_SYSTEM_OFF:
++        case QEMU_PSCI_0_1_FN_CPU_ON:
++        case QEMU_PSCI_0_2_FN_CPU_ON:
++        case QEMU_PSCI_0_2_FN64_CPU_ON:
++        case QEMU_PSCI_0_1_FN_CPU_OFF:
++        case QEMU_PSCI_0_2_FN_CPU_OFF:
++        case QEMU_PSCI_0_1_FN_CPU_SUSPEND:
++        case QEMU_PSCI_0_2_FN_CPU_SUSPEND:
++        case QEMU_PSCI_0_2_FN64_CPU_SUSPEND:
++        case QEMU_PSCI_1_0_FN_PSCI_FEATURES:
++            ret = 0;
++            break;
++        default:
++            ret = QEMU_PSCI_RET_NOT_SUPPORTED;
++        }
++        break;
++    default:
++        return false;
++    }
++    env->xregs[0] = ret;
++    return true;
++}
++
++/* HVC or SMC: pc is past the instruction already. */
++static int nvmm_handle_call(CPUState *cpu, bool smc)
++{
++    ARMCPU *arm_cpu = ARM_CPU(cpu);
++    CPUARMState *env = &arm_cpu->env;
++    uint32_t conduit = smc ? QEMU_PSCI_CONDUIT_SMC : QEMU_PSCI_CONDUIT_HVC;
++
++    cpu_synchronize_state(cpu);
++    if (arm_cpu->psci_conduit == conduit) {
++        if (!nvmm_handle_psci_call(cpu)) {
++            /* SMCCC 1.3 §5.2: unknown calls return -1. */
++            env->xregs[0] = -1;
++        }
++    } else {
++        /* No conduit here: HVC/SMC are UNDEFINED at EL1 for the guest. */
++        env->pc -= 4;
++        nvmm_inject_undef(cpu);
++    }
++    return 0;
++}
++
++/*
++ * WFI: sleep until an interrupt, a kick, or the guest's timer.  The BQL
++ * is held, so an interrupt raised under it cannot slip in between the
++ * check and the wait.
++ */
++static void nvmm_wfi(CPUState *cpu, struct nvmm_vcpu_exit *exit)
++{
++    struct nvmm_vcpu *vcpu = &cpu->accel->vcpu;
++    uint64_t ctl = exit->exitstate.cntv_ctl, cval, now, ns;
++
++    if ((cpu->interrupt_request & (CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ)) ||
++        qatomic_read(&cpu->exit_request)) {
++        return;
++    }
++    if ((ctl & 3) != 1 || (ctl & 4)) {
++        /*
++         * No timer to wait for (off, or fired: its line is up and the
++         * GIC decides): only an interrupt or a kick.  A masked timer
++         * that has not fired yet is waited for like any other: the
++         * kernel turns it into a VTIMER exit on the next entry.
++         */
++        qemu_cond_wait_bql(cpu->halt_cond);
++        return;
++    }
++    nvmm_flush(cpu);
++    if (nvmm_vcpu_getstate(&nvmm_mach, vcpu, NVMM_AARCH64_STATE_TIMER) == -1) {
++        return;
++    }
++    cval = vcpu->state->timer.cval;
++    now = exit->exitstate.cntvct;
++    if (cval <= now) {
++        return;
++    }
++    ns = muldiv64(cval - now, NANOSECONDS_PER_SECOND, nvmm_cap.arch.cntfrq);
++    if (ns < 200 * SCALE_US) {
++        return;     /* sooner than a sleep and wakeup: run until it fires */
++    }
++    qemu_cond_timedwait_bql(cpu->halt_cond, (ns + SCALE_MS - 1) / SCALE_MS);
++}
++
++/* Give the kernel the CPU's interrupt lines if they changed. */
++static void nvmm_sync_lines(CPUState *cpu)
++{
++    AccelCPUState *qcpu = cpu->accel;
++    struct nvmm_vcpu *vcpu = &qcpu->vcpu;
++    struct nvmm_aarch64_state *st = vcpu->state;
++    bool irq = cpu->interrupt_request & CPU_INTERRUPT_HARD;
++    bool fiq = cpu->interrupt_request & CPU_INTERRUPT_FIQ;
++
++    if (irq == qcpu->irq && fiq == qcpu->fiq) {
++        return;
++    }
++    st->intr.irq_pending = irq;
++    st->intr.fiq_pending = fiq;
++    st->intr.vtimer_masked = qcpu->vtimer_masked;
++    nvmm_vcpu_setstate(&nvmm_mach, vcpu, NVMM_AARCH64_STATE_INTR);
++    qcpu->irq = irq;
++    qcpu->fiq = fiq;
++}
++
++/*
++ * After every exit: while the kernel keeps the timer masked, its PPI's
++ * level is the timer condition as of the exit.  A handler that falls
++ * behind leaves CVAL in the past and the line stays up.
++ */
++static void nvmm_sync_vtimer(CPUState *cpu, struct nvmm_vcpu_exit *exit)
++{
++    ARMCPU *arm_cpu = ARM_CPU(cpu);
++    AccelCPUState *qcpu = cpu->accel;
++    uint64_t ctl = exit->exitstate.cntv_ctl;
++
++    if (exit->reason == NVMM_VCPU_EXIT_VTIMER) {
++        qemu_set_irq(arm_cpu->gt_timer_outputs[GTIMER_VIRT], 1);
++    } else if (exit->exitstate.vtimer_masked || qcpu->vtimer_masked) {
++        qemu_set_irq(arm_cpu->gt_timer_outputs[GTIMER_VIRT],
++                     exit->exitstate.vtimer_masked && (ctl & 7) == 5);
++    }
++    qcpu->vtimer_masked = exit->exitstate.vtimer_masked;
++}
++
++/* Returns EXCP_* to leave the loop with, or 0 to run again. */
++static int nvmm_handle_exit(CPUState *cpu, struct nvmm_vcpu_exit *exit)
++{
++    switch (exit->reason) {
++    case NVMM_VCPU_EXIT_NONE:
++    case NVMM_VCPU_EXIT_VTIMER:
++        return 0;
++    case NVMM_VCPU_EXIT_MEMORY:
++        return nvmm_handle_mem(cpu, exit) == 0 ? 0 : -1;
++    case NVMM_VCPU_EXIT_SYSREG:
++        return nvmm_handle_sysreg(cpu, exit);
++    case NVMM_VCPU_EXIT_HVC:
++        return nvmm_handle_call(cpu, false);
++    case NVMM_VCPU_EXIT_SMC:
++        return nvmm_handle_call(cpu, true);
++    case NVMM_VCPU_EXIT_HALTED:
++        nvmm_wfi(cpu, exit);
++        return 0;
++    case NVMM_VCPU_EXIT_SHUTDOWN:
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++        return EXCP_INTERRUPT;
++    default:
++        error_report("NVMM: unexpected exit 0x%" PRIx64 " at pc 0x%" PRIx64
++                     " (esr 0x%" PRIx64 " far 0x%" PRIx64 " hpfar 0x%"
++                     PRIx64 ")", exit->reason, exit->exitstate.pc,
++                     exit->u.inv.esr, exit->u.inv.far, exit->u.inv.hpfar);
++        nvmm_vcpu_dump(&nvmm_mach, &cpu->accel->vcpu);
++        return -1;
++    }
++}
++
++static void nvmm_ipi_signal(int sigcpu)
++{
++    /* Only interrupts the ioctl; exit_request says what is wanted. */
++}
++
++static void nvmm_init_cpu_signals(void)
++{
++    struct sigaction sigact;
++    sigset_t set;
++
++    memset(&sigact, 0, sizeof(sigact));
++    sigact.sa_handler = nvmm_ipi_signal;
++    sigaction(SIG_IPI, &sigact, NULL);
++
++    pthread_sigmask(SIG_BLOCK, NULL, &set);
++    sigdelset(&set, SIG_IPI);
++    pthread_sigmask(SIG_SETMASK, &set, NULL);
++}
++
++static int nvmm_vcpu_exec(CPUState *cpu)
++{
++    AccelCPUState *qcpu = cpu->accel;
++    struct nvmm_vcpu *vcpu = &qcpu->vcpu;
++    struct nvmm_vcpu_exit *exit = vcpu->exit;
++    int ret = 0, r;
++
++    if (cpu->halted) {
++        /* Powered off (PSCI) or not started yet. */
++        qcpu->was_halted = true;
++        return EXCP_HLT;
++    }
++    if (qcpu->was_halted) {
++        /* CPU_ON rewrote env (reset, entry point, context id). */
++        qcpu->was_halted = false;
++        qcpu->dirty = true;
++    }
++
++    cpu_exec_start(cpu);
++    while (ret == 0) {
++        if (qatomic_read(&cpu->exit_request)) {
++            ret = EXCP_INTERRUPT;
++            break;
++        }
++        nvmm_flush(cpu);
++        nvmm_sync_lines(cpu);
++
++        bql_unlock();
++        /* exit_request is read again by the kernel's signal check. */
++        smp_rmb();
++        r = nvmm_vcpu_run(&nvmm_mach, vcpu);
++        bql_lock();
++        if (r == -1) {
++            if (errno == EINTR) {
++                continue;
++            }
++            error_report("NVMM: run failed: %s", strerror(errno));
++            ret = -1;
++            break;
++        }
++        nvmm_sync_vtimer(cpu, exit);
++        ret = nvmm_handle_exit(cpu, exit);
++        if (cpu->halted) {
++            ret = EXCP_HLT;     /* PSCI CPU_OFF, SYSTEM_OFF/RESET */
++        }
++    }
++    cpu_exec_end(cpu);
++    qatomic_set(&cpu->exit_request, false);
++
++    if (ret < 0) {
++        qemu_system_guest_panicked(cpu_get_crash_info(cpu));
++        return EXCP_HLT;
++    }
++    return ret;
++}
++
++static int nvmm_init_vcpu(CPUState *cpu)
++{
++    Error *local_error = NULL;
++    AccelCPUState *qcpu;
++    int err;
++
++    nvmm_init_cpu_signals();
++
++    if (nvmm_migration_blocker == NULL) {
++        error_setg(&nvmm_migration_blocker, "NVMM: migration not supported");
++        if (migrate_add_blocker(&nvmm_migration_blocker, &local_error) < 0) {
++            error_report_err(local_error);
++            return -EINVAL;
++        }
++    }
++
++    qcpu = g_new0(AccelCPUState, 1);
++    if (nvmm_vcpu_create(&nvmm_mach, cpu->cpu_index, &qcpu->vcpu) == -1) {
++        err = errno;
++        error_report("NVMM: vcpu_create: %s", strerror(err));
++        g_free(qcpu);
++        return -err;
++    }
++    if (nvmm_vcpu_configure(&nvmm_mach, &qcpu->vcpu, NVMM_VCPU_CONF_CALLBACKS,
++                            (void *)&nvmm_callbacks) == -1) {
++        err = errno;
++        error_report("NVMM: vcpu_configure: %s", strerror(err));
++        nvmm_vcpu_destroy(&nvmm_mach, &qcpu->vcpu);
++        g_free(qcpu);
++        return -err;
++    }
++    /* The kernel gives every vCPU the machine's counter offset. */
++    if (nvmm_vcpu_getstate(&nvmm_mach, &qcpu->vcpu,
++                           NVMM_AARCH64_STATE_TIMER) == -1) {
++        err = errno;
++        nvmm_vcpu_destroy(&nvmm_mach, &qcpu->vcpu);
++        g_free(qcpu);
++        return -err;
++    }
++    nvmm_voff = qcpu->vcpu.state->timer.voff;
++
++    ARM_CPU(cpu)->gt_cntfrq_hz = nvmm_cap.arch.cntfrq;
++    qcpu->dirty = true;
++    cpu->accel = qcpu;
++    return 0;
++}
++
++static void nvmm_destroy_vcpu(CPUState *cpu)
++{
++    nvmm_vcpu_destroy(&nvmm_mach, &cpu->accel->vcpu);
++    g_free(cpu->accel);
++    cpu->accel = NULL;
++}
++
++/* ------------------------------------------------------------------------ */
++/* State synchronization (accel ops) */
++
++static void do_nvmm_cpu_synchronize_state(CPUState *cpu, run_on_cpu_data arg)
++{
++    nvmm_get_registers(cpu);
++    cpu->accel->dirty = true;
++}
++
++static void do_nvmm_cpu_synchronize_post_reset(CPUState *cpu,
++                                               run_on_cpu_data arg)
++{
++    nvmm_set_registers(cpu);
++    cpu->accel->dirty = false;
++}
++
++static void do_nvmm_cpu_synchronize_pre_loadvm(CPUState *cpu,
++                                               run_on_cpu_data arg)
++{
++    cpu->accel->dirty = true;
++}
++
++static void nvmm_cpu_synchronize_state(CPUState *cpu)
++{
++    if (!cpu->accel->dirty) {
++        run_on_cpu(cpu, do_nvmm_cpu_synchronize_state, RUN_ON_CPU_NULL);
++    }
++}
++
++static void nvmm_cpu_synchronize_post_reset(CPUState *cpu)
++{
++    run_on_cpu(cpu, do_nvmm_cpu_synchronize_post_reset, RUN_ON_CPU_NULL);
++}
++
++static void nvmm_cpu_synchronize_pre_loadvm(CPUState *cpu)
++{
++    run_on_cpu(cpu, do_nvmm_cpu_synchronize_pre_loadvm, RUN_ON_CPU_NULL);
++}
++
++static void *nvmm_cpu_thread_fn(void *arg)
++{
++    CPUState *cpu = arg;
++    int r;
++
++    rcu_register_thread();
++    bql_lock();
++    qemu_thread_get_self(cpu->thread);
++    cpu->thread_id = qemu_get_thread_id();
++    current_cpu = cpu;
++
++    r = nvmm_init_vcpu(cpu);
++    if (r < 0) {
++        error_report("NVMM: cannot create vCPU %d: %s", cpu->cpu_index,
++                     strerror(-r));
++        exit(1);
++    }
++    cpu_thread_signal_created(cpu);
++    qemu_guest_random_seed_thread_part2(cpu->random_seed);
++
++    do {
++        if (cpu_can_run(cpu)) {
++            r = nvmm_vcpu_exec(cpu);
++            if (r == EXCP_DEBUG) {
++                cpu_handle_guest_debug(cpu);
++            }
++        }
++        while (cpu_thread_is_idle(cpu)) {
++            qemu_cond_wait_bql(cpu->halt_cond);
++        }
++        qemu_wait_io_event_common(cpu);
++    } while (!cpu->unplug || cpu_can_run(cpu));
++
++    nvmm_destroy_vcpu(cpu);
++    cpu_thread_signal_destroyed(cpu);
++    bql_unlock();
++    rcu_unregister_thread();
++    return NULL;
++}
++
++static void nvmm_start_vcpu_thread(CPUState *cpu)
++{
++    char thread_name[VCPU_THREAD_NAME_SIZE];
++
++    snprintf(thread_name, VCPU_THREAD_NAME_SIZE, "CPU %d/NVMM",
++             cpu->cpu_index);
++    qemu_thread_create(cpu->thread, thread_name, nvmm_cpu_thread_fn, cpu,
++                       QEMU_THREAD_JOINABLE);
++}
++
++static void nvmm_kick_vcpu_thread(CPUState *cpu)
++{
++    /* Leave nvmm_vcpu_exec (pause, run_on_cpu work, new interrupts). */
++    qatomic_set(&cpu->exit_request, 1);
++    cpus_kick_thread(cpu);      /* SIG_IPI: the run ioctl returns */
++}
++
++static void nvmm_accel_ops_class_init(ObjectClass *oc, void *data)
++{
++    AccelOpsClass *ops = ACCEL_OPS_CLASS(oc);
++
++    ops->create_vcpu_thread = nvmm_start_vcpu_thread;
++    ops->kick_vcpu_thread = nvmm_kick_vcpu_thread;
++    ops->synchronize_post_reset = nvmm_cpu_synchronize_post_reset;
++    ops->synchronize_post_init = nvmm_cpu_synchronize_post_reset;
++    ops->synchronize_state = nvmm_cpu_synchronize_state;
++    ops->synchronize_pre_loadvm = nvmm_cpu_synchronize_pre_loadvm;
++}
++
++static const TypeInfo nvmm_accel_ops_type = {
++    .name = ACCEL_OPS_NAME("nvmm"),
++    .parent = TYPE_ACCEL_OPS,
++    .class_init = nvmm_accel_ops_class_init,
++    .abstract = true,
++};
++
++/* ------------------------------------------------------------------------ */
++/* Guest memory */
++
++static void nvmm_update_mapping(hwaddr start_pa, ram_addr_t size,
++                                uintptr_t hva, bool add, bool rom,
++                                bool quiet, const char *name)
++{
++    int ret, prot;
++
++    if (add) {
++        prot = PROT_READ | PROT_EXEC;
++        if (!rom) {
++            prot |= PROT_WRITE;
++        }
++        ret = nvmm_gpa_map(&nvmm_mach, hva, start_pa, size, prot);
++    } else {
++        ret = nvmm_gpa_unmap(&nvmm_mach, hva, start_pa, size);
++    }
++    if (ret == -1 && !quiet) {
++        error_report("NVMM: cannot %s '%s' at gpa 0x%" HWADDR_PRIx
++                     ", 0x%" PRIx64 " bytes, hva %p: %s",
++                     add ? "map" : "unmap", name, start_pa, (uint64_t)size,
++                     (void *)hva, strerror(errno));
++    }
++}
++
++/*
++ * RAM is mapped read-write, ROM and ROM devices in ROMD mode (flash:
++ * edk2's code and variables) read-only, so the guest can fetch from them;
++ * a write to those, and everything else, traps to the device model.
++ *
++ * A flash command (a write) takes the device out of ROMD mode, so reads
++ * return status: the core then deletes the ROMD section, but the region
++ * already reads as not ROMD.  So a ROM device is unmapped whatever its
++ * mode, and a delete that finds nothing mapped (the section that was not
++ * ROMD) is not an error.
++ */
++static void nvmm_process_section(MemoryRegionSection *section, int add)
++{
++    MemoryRegion *mr = section->mr;
++    hwaddr start_pa = section->offset_within_address_space;
++    ram_addr_t size = int128_get64(section->size);
++    unsigned int delta;
++    uintptr_t hva;
++    bool romd = memory_region_is_romd(mr);
++
++    if (!memory_region_is_ram(mr) && !(add ? romd : mr->rom_device)) {
++        return;
++    }
++
++    delta = qemu_real_host_page_size() -
++            (start_pa & ~qemu_real_host_page_mask());
++    delta &= ~qemu_real_host_page_mask();
++    if (delta > size) {
++        return;
++    }
++    start_pa += delta;
++    size -= delta;
++    size &= qemu_real_host_page_mask();
++    if (!size || (start_pa & ~qemu_real_host_page_mask())) {
++        return;
++    }
++
++    hva = (uintptr_t)memory_region_get_ram_ptr(mr) +
++          section->offset_within_region + delta;
++    nvmm_update_mapping(start_pa, size, hva, add,
++                        mr->rom_device || memory_region_is_rom(mr),
++                        !add && mr->rom_device, mr->name);
++}
++
++static void nvmm_region_add(MemoryListener *listener,
++                            MemoryRegionSection *section)
++{
++    memory_region_ref(section->mr);
++    nvmm_process_section(section, 1);
++}
++
++static void nvmm_region_del(MemoryListener *listener,
++                            MemoryRegionSection *section)
++{
++    nvmm_process_section(section, 0);
++    memory_region_unref(section->mr);
++}
++
++static void nvmm_log_sync(MemoryListener *listener,
++                          MemoryRegionSection *section)
++{
++    MemoryRegion *mr = section->mr;
++
++    if (!memory_region_is_ram(mr)) {
++        return;
++    }
++    memory_region_set_dirty(mr, 0, int128_get64(section->size));
++}
++
++static MemoryListener nvmm_memory_listener = {
++    .name = "nvmm",
++    .region_add = nvmm_region_add,
++    .region_del = nvmm_region_del,
++    .log_sync = nvmm_log_sync,
++    .priority = MEMORY_LISTENER_PRIORITY_ACCEL,
++};
++
++static void nvmm_ram_block_added(RAMBlockNotifier *n, void *host, size_t size,
++                                 size_t max_size)
++{
++    if (nvmm_hva_map(&nvmm_mach, (uintptr_t)host, max_size) == -1) {
++        error_report("NVMM: cannot map hva %p, 0x%zx bytes: %s", host,
++                     max_size, strerror(errno));
++    }
++}
++
++static struct RAMBlockNotifier nvmm_ram_notifier = {
++    .ram_block_added = nvmm_ram_block_added,
++};
++
++/* ------------------------------------------------------------------------ */
++
++static int nvmm_accel_init(MachineState *ms)
++{
++    int err;
++
++    if (nvmm_init() == -1) {
++        err = errno;
++        error_report("NVMM: cannot open /dev/nvmm: %s (is nvmm.ko loaded?)",
++                     strerror(err));
++        return -err;
++    }
++    if (nvmm_capability(&nvmm_cap) == -1) {
++        err = errno;
++        error_report("NVMM: capability: %s", strerror(err));
++        return -err;
++    }
++    if (nvmm_cap.version < NVMM_KERN_VERSION) {
++        error_report("NVMM: kernel version %u, need %u", nvmm_cap.version,
++                     NVMM_KERN_VERSION);
++        return -EPROGMISMATCH;
++    }
++    if (nvmm_cap.state_size != sizeof(struct nvmm_aarch64_state)) {
++        error_report("NVMM: state size %u, expected %zu",
++                     nvmm_cap.state_size, sizeof(struct nvmm_aarch64_state));
++        return -EPROGMISMATCH;
++    }
++    if (nvmm_cap.arch.cntfrq == 0) {
++        error_report("NVMM: the kernel reports no counter frequency");
++        return -EPROGMISMATCH;
++    }
++    if (nvmm_machine_create(&nvmm_mach) == -1) {
++        err = errno;
++        error_report("NVMM: machine_create: %s", strerror(err));
++        return -err;
++    }
++
++    memory_listener_register(&nvmm_memory_listener, &address_space_memory);
++    ram_block_notifier_add(&nvmm_ram_notifier);
++    return 0;
++}
++
++static void nvmm_accel_class_init(ObjectClass *oc, void *data)
++{
++    AccelClass *ac = ACCEL_CLASS(oc);
++
++    ac->name = "NVMM";
++    ac->init_machine = nvmm_accel_init;
++    ac->allowed = &nvmm_allowed;
++}
++
++static const TypeInfo nvmm_accel_type = {
++    .name = ACCEL_CLASS_NAME("nvmm"),
++    .parent = TYPE_ACCEL,
++    .class_init = nvmm_accel_class_init,
++};
++
++static void nvmm_type_init(void)
++{
++    type_register_static(&nvmm_accel_type);
++    type_register_static(&nvmm_accel_ops_type);
++}
++
++type_init(nvmm_type_init);

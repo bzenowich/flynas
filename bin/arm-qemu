@@ -1,5 +1,5 @@
 #!/bin/bash
-# arm-qemu [WORK] — cross-build QEMU (TCG only) for the Pi (aarch64
+# arm-qemu [WORK] — cross-build QEMU (TCG; NVMM for aarch64-softmmu) for the Pi (aarch64
 # DragonFly) and pack it as WORK/qemu-aarch64-dragonfly.tgz.
 # Plan and test stages: docs/qemu.md (this script is §3, its test T0).
 #
@@ -245,7 +245,7 @@ build_qemu() {
         --disable-opengl --disable-curses --disable-spice --disable-netmap \
         --disable-libdw --disable-werror --disable-capstone \
         --disable-vnc-jpeg --disable-png --disable-vnc-sasl \
-        --disable-nvmm --disable-kvm --disable-xen --disable-guest-agent \
+        --enable-nvmm --disable-kvm --disable-xen --disable-guest-agent \
         --disable-gio --disable-gnutls --disable-nettle --disable-gcrypt \
         --disable-zstd --disable-lzo --disable-snappy --disable-bzip2 \
         --disable-libssh --disable-curl --disable-libusb --disable-usb-redir \

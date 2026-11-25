@@ -544,9 +544,77 @@ work. P2 and P1 carry most of the risk.
     extra ISBs each way).
   - P1 test 100k per CPU PASS, 200 install cycles PASS. Killing a
     process inside VCPU_RUN works, and unload follows.
-- **Not done.**
-  - The swap-pressure part of the §4 test. The Pi has no swap
-    configured; needs a swap file and a memory hog.
-  - An INVARIANTS kernel run.
-  - Lazy EL1 sysreg switching and skipping the host ESR/FAR restore are
-    still open for exit cost.
+- **Swap pressure (2026-11-25).** `s2test -H HOGMB` forks a hog that
+  touches HOGMB of anonymous memory between a guest write pass and a
+  guest check pass, three rounds. The Pi has 4 GB of swap on
+  `/vm/swapfile` (vn0, attached by hand, not at boot).
+  - `-m 3072 -H 4096`: **12/0**. Each round pages most of the guest out
+    and back in: hog 31–43 s, guest check 16–17 s, no stale or lost
+    words.
+  - `-m 4096 -H 4096` and `-m 6144 -H 4096` lose the hog to the OOM
+    killer in later rounds (status 9), but the guest check still passes
+    every round. That overcommit is the test's sizing, not a stage-2
+    bug.
+- **INVARIANTS.** Both `ARM64_VIRT` and `ARM64_RPI4_R6` already build
+  with INVARIANTS, so every P2/P3 run above was an INVARIANTS run.
+- **Not done.** Lazy EL1 sysreg switching and skipping the host ESR/FAR
+  restore are still open for exit cost.
+
+### P3 exits, timer and libnvmm (2026-11-25)
+- **ABI** (`nvmm_aarch64.h`, NVMM_KERN_VERSION 3).
+  - `nvmm_cap_md.cntfrq`: the counter frequency.
+  - `exitstate.cntvct`: the guest's virtual count at the exit.
+  - `exitstate.cntv_ctl` and `exitstate.vtimer_masked` on every exit.
+  - Events: EXCP (synchronous exception to the guest's EL1; UNDEF is
+    esr 0x2000000) and INTR (HCR_EL2.VI).
+- **Kernel exits.**
+  - PMU and debug registers trap (MDCR_EL2 0xe60).
+  - CNTP_* trap (CNTHCTL: EL1PCTEN only).
+  - DC set/way is emulated in the kernel: a walk of the stage-2 tables
+    cleans and invalidates the guest's mapped RAM to PoC, once per run of
+    consecutive set/way ops.
+  - ACTLR_EL1 (TACR) reads as 0 and ignores writes, in the kernel.
+  - All other sysreg traps go to userland as EXIT_SYSREG, with pc still
+    at the instruction.
+  - The livelock counter resets on every exit that reaches userland. A
+    guest polling a device register repeats the same MMIO exit
+    legitimately; the counter is only for exits the kernel retries
+    itself.
+  - A kick (signal) is checked before every entry, so a SIG_IPI that
+    lands between two runs is not lost.
+- **Virtual timer contract** (Stage A; the same as Hypervisor.framework).
+  - The guest's CNTV runs on the hardware. Its PPI 27 is unmasked at the
+    host GIC while the vCPU runs.
+  - When it fires: EXIT_VTIMER, and the kernel masks the PPI
+    (`vtimer_masked`). Userland raises the line in its interrupt
+    controller.
+  - On every exit while masked, userland sets the line to
+    `(cntv_ctl & 7) == 5`.
+  - The kernel unmasks at entry once the timer no longer asserts.
+  - **Bug found on virt:** the line was lowered at an exit where CVAL was
+    still in the future, then the count passed CVAL before the next
+    entry. Masked, the timer could not interrupt, and the guest waited
+    forever (it stalled after 1000 ticks under nested TCG). Now an entry
+    that finds the timer asserted while the last exit showed it quiet
+    exits with VTIMER instead. QEMU's WFI wait is bounded by CVAL even
+    while masked, for the same reason.
+- **libnvmm** (`lib/libnvmm/libnvmm_aarch64.c`).
+  - `nvmm_assist_mem()`: ISV syndromes, every size, sign extension,
+    xzr. No decoder: ISV=0 accesses fail with ENODEV.
+  - `nvmm_gva_to_gpa()`: 4 KB granule, TTBR0/TTBR1, blocks, AP/PXN/EL0.
+  - `nvmm_vcpu_dump()`.
+  - Built for aarch64 by `lib/Makefile` and `include/Makefile`.
+- **Tests.** `tools/nvmm-test/libtest` checks every load/store form
+  through the assist and the walker. `s2test` adds:
+  - sysregs: PMU/debug/CNTP exits, UNDEF injection.
+  - set/way loop.
+  - the timer at 1 kHz, spinning and in WFI (EXIT_HALTED, the host
+    sleeps until CVAL).
+  - `-3` runs only these; `-T SECS` sets the timer length.
+- **virt (nested TCG):** libtest 21/0, `s2test -3 -T 4` 10/0, 4000
+  ticks with under 1 ms drift.
+- **Pi (P3 module on kernel #2):**
+  - libtest 21/0. Full s2test 32/0 (1 GB): set/way pass 116 ms.
+  - `s2test -3 -T 60`: **60000 ticks in 59.9997 s (−0.30 ms), worst
+    handling latency 29 µs**, 60000 HALTED exits. The §4 exit test
+    passes.

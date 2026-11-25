@@ -5,6 +5,7 @@
 #        with edk2 pflash + NoCloud seed ISO, slirp hostfwd 2222->22;
 #        waits until ssh works, prints "boot_s=N". Guest keeps running.
 #        env FWD=",hostfwd=tcp:127.0.0.1:3000-:3000" adds slirp forwards
+#        env ACCEL=nvmm runs on the hypervisor (default: multi-threaded TCG)
 #   vm.sh ssh CMD...   run a command in the guest (as alpine; doas for root)
 #   vm.sh stop         poweroff (then kill) the guest
 # One guest at a time; hard wall-clock limit via timeout(1).
@@ -13,6 +14,7 @@ B=$W/img/alpine-3.24.4-aarch64-cloudinit-r0.qcow2
 K=$W/seed/id_guest
 SSHO="-n -i $K -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5"
 LIMIT=${LIMIT:-3600}
+ACCEL=${ACCEL:-tcg,thread=multi,tb-size=256}
 
 cmd=$1; shift
 case $cmd in
@@ -36,7 +38,7 @@ start)
 	: > $R/serial.log
 	s=$(date +%s)
 	timeout $LIMIT qemu-system-aarch64 -M virt -cpu cortex-a72 \
-	  -accel tcg,thread=multi,tb-size=256 -smp $SMP -m $MEM \
+	  -accel $ACCEL -smp $SMP -m $MEM \
 	  -nographic -vga none -monitor none -serial file:$R/serial.log \
 	  -drive if=pflash,format=raw,readonly=on,file=/usr/local/share/qemu/edk2-aarch64-code.fd \
 	  -drive if=pflash,format=raw,file=$R/vars.fd \
