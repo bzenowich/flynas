@@ -463,3 +463,90 @@ work. P2 and P1 carry most of the risk.
     each way. Most guest exits only need ESR, FAR and HPFAR, so lazy
     sysreg switching (as KVM does) is an option if exits turn out to
     dominate.
+
+### P2 stage 2, machines and vCPUs (fork `7e3db069c5`, `01f87cd53f`, 2026-11-25)
+- **Stage-2 pmap** (`pmap.c`, `pmap.h`). `PMAP_STAGE2` makes a
+  vmspace's pmap the guest's IPA space, so x86 NVMM's memory model carries
+  over: guest RAM is ordinary pageable VM, and the MI loop faults it in
+  with `vm_fault()`.
+  - 39-bit IPA, walk from L1 (VTCR SL0=1). The root is an L1 table hung
+    under `L0[0]` of the normal pmap tree.
+  - S2AP (bit 7 = write, the opposite sense to stage 1's AP), MemAttr WB
+    or device, XN.
+  - Software DBM as for stage 1. `pte_writable()`, `pte_mkro()` and
+    friends take the pmap.
+  - TLB maintenance goes through a hook, `pm_s2inval`, which issues
+    `HYP_FN_TLBI_IPA` (broadcast `IPAS2E1IS` per page plus `VMALLE1IS`;
+    above 64 pages, `VMALLS12E1IS`).
+  - Every stage-2 enter of a WB page cleans it to PoC and syncs the
+    icache, since the guest may run with caches off.
+  - `pmap_stage2_fault()` resolves access-flag faults and clean-page
+    write faults in place.
+- **TLB rules** (§3.3).
+  - VMID = machid + 1 (NVMM allows 128 machines). The P1 self-test uses
+    VMID 255. Destroy flushes the VMID everywhere.
+  - Guest HCR has FB | BSU_IS, so guest TLBI and IC broadcast.
+  - The per-entry `VMALLS12E1` is gone. Instead, the entry does a local
+    `TLBI VMALLE1; IC IALLU` (hc.flush) only when another vCPU of the
+    same machine ran last on this CPU.
+  - SCTLR/TCR are switched with EPD0/EPD1 set first, for erratum 1319367
+    (all A72 revisions).
+- **vCPUs.** One contiguous page per vCPU holds the hypctx and the guest
+  FP. State goes through the comm page (GPRS, SYSREGS, FPU, TIMER, INTR).
+  - FP traps (CPTR_EL2.TFP) until the guest first uses it. After that,
+    FP is switched eagerly around each entry, with the thread's own FP
+    parked in its pcb.
+  - Exits:
+    - Stage-2 abort: fixed in place, or EXIT_MEMORY (the MI loop faults
+      RAM in; MMIO goes to userland with the ESR syndrome).
+    - HVC: exit, pc already past it.
+    - SMC: pc += 4, exit.
+    - WFI: HALTED. WFE: re-enter.
+    - Sysreg trap: exit, pc at the instruction.
+    - Host IRQ: re-enter unless `os_return_needed()`.
+    - Anything else: INVALID with ESR/FAR/HPFAR.
+  - A livelock detector reports any non-IRQ exit that repeats 200000
+    times in a row (stage-2 descriptors included) and returns INVALID.
+  - `NVMM_MAX_RAM` is 512 GB on aarch64.
+- **HPFAR on real hardware.** For a stage-2 *permission* fault that was
+  not on a stage-1 walk, HPFAR_EL2 is UNKNOWN. QEMU fills it in; the A72
+  leaves 0.
+  - Symptom: the first Pi run spun forever on DBM write faults against
+    IPA 0.
+  - Fix: the EL2 exit translates FAR with `AT S1E1R` while the guest's
+    stage 1 is still live (as KVM does). If the walk fails, HPFAR = ~0
+    and the guest retries.
+- **Test: `tools/nvmm-test/s2test`** (raw ioctls, static; built by
+  `build.sh`). The guest runs with its stage-1 MMU on (identity map, 1 GB
+  blocks, VBAR full of `hvc #0xee`). It checks:
+  - The guest writes then reads one word per page of all RAM; the host
+    checks it, and the reverse.
+  - A dense 64-byte-stride pass.
+  - FP: first-use trap, guest result, host FP intact.
+  - WFI → HALTED.
+  - MMIO load: exit syndrome, emulation, step.
+  - GPA remap under the guest: the guest sees the new page at once.
+  - Unmap gives MMIO; remap back works.
+  - Two vCPUs with the same VMID and ASID but different stage-1 tables
+    for one VA (the hc.flush rule).
+  - Two machines with the same GPA and different memory (VMIDs).
+  - fork() with the child writing guest RAM (VM_INHERIT_SHARE).
+  - 20 create/destroy cycles.
+- **virt.** P1 test PASS, s2test 22/0 (128 MB).
+- **Pi (kernel #2 = P2 pmap, at 1.2 GHz).**
+  - s2test 22/0 on 3 runs with 1 GB.
+  - Faulting in 260096 guest pages takes 3.36 s (**12.9 µs per page**:
+    vm_fault, zero-fill, clean to PoC).
+  - Userland HVC round trip **4.7 µs** (VCPU_RUN plus a GETSTATE ioctl
+    each).
+  - In-kernel exits (P1 test) **2.03 µs**. The 0.34 µs over the 1.69 µs
+    no-TLBI experiment is the erratum 1319367 SCTLR/TCR sequence (two
+    extra ISBs each way).
+  - P1 test 100k per CPU PASS, 200 install cycles PASS. Killing a
+    process inside VCPU_RUN works, and unload follows.
+- **Not done.**
+  - The swap-pressure part of the §4 test. The Pi has no swap
+    configured; needs a swap file and a memory hog.
+  - An INVARIANTS kernel run.
+  - Lazy EL1 sysreg switching and skipping the host ESR/FAR restore are
+    still open for exit cost.

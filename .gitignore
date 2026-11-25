@@ -7,6 +7,8 @@ tools/uitest/node_modules/
 ui/reference/
 !tools/arm-smoke/
 !tools/llvm/
+!tools/nvmm-test/
+tools/nvmm-test/s2test
 logs/
 /console.log
 /serial-in.sock
