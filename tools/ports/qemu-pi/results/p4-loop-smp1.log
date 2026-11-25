@@ -1,0 +1,22 @@
+# Tue Nov 24 10:21:38 PM EST 2026 bootloop smp=1 n=20 mem=1024 accel=nvmm
+boot 1 rc=0 boot_s=43 1 0 stopped after 6s temp=61.35 degC (SoC), OK 
+boot 2 rc=0 boot_s=35 1 0 stopped after 6s temp=60.86 degC (SoC), OK 
+boot 3 rc=0 boot_s=36 1 0 stopped after 6s temp=59.40 degC (SoC), OK 
+boot 4 rc=0 boot_s=36 1 0 stopped after 6s temp=60.86 degC (SoC), OK 
+boot 5 rc=0 boot_s=36 1 0 stopped after 6s temp=59.89 degC (SoC), OK 
+boot 6 rc=0 boot_s=36 1 0 stopped after 6s temp=59.89 degC (SoC), OK 
+boot 7 rc=0 boot_s=36 1 0 stopped after 6s temp=59.89 degC (SoC), OK 
+boot 8 rc=0 boot_s=36 1 0 stopped after 6s temp=59.89 degC (SoC), OK 
+boot 9 rc=0 boot_s=35 1 0 stopped after 6s temp=58.91 degC (SoC), OK 
+boot 10 rc=0 boot_s=36 1 0 stopped after 6s temp=59.89 degC (SoC), OK 
+boot 11 rc=0 boot_s=36 1 0 stopped after 6s temp=58.43 degC (SoC), OK 
+boot 12 rc=0 boot_s=36 1 0 stopped after 6s temp=58.43 degC (SoC), OK 
+boot 13 rc=0 boot_s=39 1 0 stopped after 6s temp=58.91 degC (SoC), OK 
+boot 14 rc=0 boot_s=36 1 0 stopped after 6s temp=59.40 degC (SoC), OK 
+boot 15 rc=0 boot_s=36 1 0 stopped after 6s temp=59.89 degC (SoC), OK 
+boot 16 rc=0 boot_s=36 1 0 stopped after 6s temp=58.43 degC (SoC), OK 
+boot 17 rc=0 boot_s=36 1 0 stopped after 6s temp=57.45 degC (SoC), OK 
+boot 18 rc=0 boot_s=36 1 0 stopped after 6s temp=58.91 degC (SoC), OK 
+boot 19 rc=0 boot_s=35 1 0 stopped after 6s temp=57.94 degC (SoC), OK 
+boot 20 rc=0 boot_s=36 1 0 stopped after 6s temp=57.94 degC (SoC), OK 
+# Tue Nov 24 10:36:18 PM EST 2026 done

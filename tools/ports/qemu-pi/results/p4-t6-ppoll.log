@@ -1,0 +1,31 @@
+== PRE=none DragonFly arm64.base.107.gd1363-DEVELOPMENT #2: Tue Nov 24 1
+boot_s=44
+    inet 10.77.0.2/24 scope global eth1
+== usleep 1000 x100 / usleep 0 x100 / true x100
+real	0m 0.41s
+real	0m 0.32s
+real	0m 0.30s
+== guest -> host via tap, 40 MB
+sent 41943040 bytes in 2.16 s = 19.44 MB/s
+== host -> guest via tap, 40 MB
+recv 41943040 bytes in 2.69 s = 15.57 MB/s
+== guest -> host via slirp, 40 MB
+sent 41943040 bytes in 2.63 s = 15.94 MB/s
+== host -> guest via slirp, 40 MB
+recv 41943040 bytes in 1.98 s = 21.23 MB/s
+== guest -> host via tap, 40 MB
+sent 41943040 bytes in 2.05 s = 20.46 MB/s
+== host -> guest via tap, 40 MB
+recv 41943040 bytes in 2.83 s = 14.85 MB/s
+== guest -> host via slirp, 40 MB
+sent 41943040 bytes in 2.98 s = 14.08 MB/s
+== host -> guest via slirp, 40 MB
+recv 41943040 bytes in 2.00 s = 20.98 MB/s
+== ping host->guest tap, idle
+round-trip min/avg/max/stddev = 0.374/1.137/7.135/2.000 ms
+== T4
+xz -6 -T1: real 11.81
+gzip -6: real 1.60
+hw.sensors.bcmtemp0.temp0: 59.40 degC (SoC), OK
+stopped after 6s
+== end

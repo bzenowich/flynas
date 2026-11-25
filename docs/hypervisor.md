@@ -635,7 +635,7 @@ work. P2 and P1 carry most of the risk.
   one, and `last_gpa`/`last_pc`/`last_esr`. A stuck guest shows up as
   `mem_rep` climbing; `last_pc` plus QMP `info registers` (which also
   kicks the vCPU) finds the instruction.
-- **Three QEMU bugs, all "env and the kernel disagree":**
+- **Four QEMU bugs; the first three are "env and the kernel disagree":**
   1. **Replayed MMIO after a device sync (Linux boot 19 s → 1 s).**
      virtio-pci's `device_status` write calls `cpu_synchronize_state()`
      from inside the MMIO callback. That copied the registers into env
@@ -657,6 +657,15 @@ work. P2 and P1 carry most of the risk.
      stale state at PC 0 and looped in the vector table (PC 0x200).
      Fix: the thread loop sets `was_halted` whenever the CPU is halted,
      so the first exec after CPU_ON flushes env.
+  4. **Guest timers slept a host tick (usleep 1000 took 14.5 ms).** The
+     WFI wait used `qemu_cond_timedwait()`, whose timeout the host rounds
+     up to its tick (hz 100). It is now `ppoll()` with an exact timeout,
+     with SIG_IPI blocked across the `exit_request` check and unblocked
+     only inside `ppoll`. Every kick sets `exit_request` before it signals,
+     so no wakeup is lost. In-guest `usleep 1000` now costs ~1 ms.
+- **T3 boot loop:** 20 boots each at smp 1, 2 and 4 (1 GB), 60/60 to
+  ssh, 35–53 s each (the first boot runs cloud-init), no oops/segfault
+  lines in any guest dmesg (`results/p4-loop-smp{1,2,4}.log`).
 - **Boot.** Alpine aarch64 cloud image, edk2, kept disk, cloud-init off:
   **50 s** to ssh at smp 1 and at smp 4 / 2 GB (TCG: ~200 s at smp 4,
   322 s at smp 1). Netboot kernel to an initramfs shell: 1.0 s.
@@ -679,3 +688,56 @@ work. P2 and P1 carry most of the risk.
   QEMU. Each tick is one VTIMER exit plus about three GICv2 CPU-interface
   accesses (IAR at 0x0801000C, EOIR at 0x08010010). Stage B (P5) would
   remove the GICC exits; see the P5 decision below.
+- **T5, disk** (smp 4 / 2 GB, `cache=none,aio=threads` on UFS `/vm`,
+  fio as in `docs/qemu.md` T5; `pi/t5-run.sh`, `results/p4-t5.log`):
+
+  | | raw NVMM | raw TCG | qcow2 NVMM | qcow2 TCG |
+  |---|---|---|---|---|
+  | seq write 1M qd4 | 113 MB/s | 113 | 130 | 121 |
+  | seq read 1M qd4 | 66 MB/s | 79 | 65 | 78 |
+  | 4k randread qd16 | **3854 IOPS** | 397 | **3520** | 340 |
+  | 4k randwrite qd16 | **2454 IOPS** | 343 | **2338** | 321 |
+  | `dd` 1 GB write, fsync | 110 MB/s | 40.8 | 133 | 39.5 |
+
+  Sequential throughput is the USB disk's; random I/O is ~10× TCG.
+  Integrity: 1 GB of urandom matched in the guest on both disks and on
+  the host for raw after poweroff; `qemu-img check` is clean.
+- **T6, network** (tap host-only and slirp, MTU 1500, 40 MB per run,
+  `pi/k69-rerun.sh`, `results/p4-t6.log` and `p4-t6-ppoll.log`):
+
+  | | NVMM | TCG (#63/#68) |
+  |---|---|---|
+  | tap guest→host | 19–23 MB/s | 4.5–5.4 |
+  | tap host→guest | 15–22 MB/s | 1.7–3.2 |
+  | slirp guest→host | 14–16 MB/s | 3.1–3.8 |
+  | slirp host→guest | 21–23 MB/s | 3.9–4.1 |
+  | ping host→guest over tap (avg) | 0.5–1.1 ms | 3.3 ms |
+  | in-guest `usleep 1000` | ~1 ms (after fix 4) | ~6.7 ms |
+- **T7, containers** (fresh guest smp 4 / 2 GB, slirp forwards;
+  `pi/t7-run.sh`, `results/p4-t7.log`). Times from the start of the
+  in-guest script:
+
+  | step | NVMM | TCG |
+  |---|---|---|
+  | guest boot to ssh (fresh, cloud-init) | 52 s | 381 s |
+  | `apk add docker …` done | 19 s | 183 s |
+  | dockerd up | 23 s | 252 s |
+  | forgejo:11 pulled (256 MB) | 47 s | 463 s |
+  | forgejo first HTTP 200 | **67 s** | 629 s |
+  | vaultwarden pulled (403 MB) | 97 s | 964 s |
+  | vaultwarden `/alive` 200 | **102 s** | 1007 s |
+
+  Page loads from the Pi through slirp take 0.11–0.13 s, first try or
+  warm. TCG took 0.40–0.93 s; the NVMM figure is mostly `fetch` startup.
+  QEMU's RSS is 1.3 GB, at 7% CPU when idle.
+- **P4 exit test: passed.** edk2 → Alpine boots on `-accel nvmm` at smp
+  1, 2 and 4; 20 boots each; T4–T7 rerun with the speedups above.
+
+### P5 decision: deferred (2026-11-25)
+Stage A meets the §3.5 bar with room to spare. Forgejo's pull, extract
+and first 200 take 44 s after dockerd is up (the goal was under 5 min),
+and the guest is within 5–20% of native on CPU work. Disk and network
+are 5–10× TCG. The GICC exits (about three per interrupt) remain the
+largest exit source, but nothing measured is bound by them. Revisit P5
+if a multi-VM soak (P7) shows interrupt-heavy guests losing throughput
+or the host's CPU going to exit handling.

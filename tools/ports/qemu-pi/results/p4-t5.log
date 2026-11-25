@@ -1,0 +1,33 @@
+== Wed Nov 25 04:11:03 UTC 2026 accel=nvmm
+boot_s=44
+sh: lsblk: not found
+== /dev/vdc
+  WRITE: bw=108MiB/s (113MB/s), 108MiB/s-108MiB/s (113MB/s-113MB/s), io=1024MiB (1074MB), run=9516-9516msec
+   READ: bw=63.3MiB/s (66.4MB/s), 63.3MiB/s-63.3MiB/s (66.4MB/s-66.4MB/s), io=1024MiB (1074MB), run=16174-16174msec
+  read: IOPS=3854, BW=15.1MiB/s (15.8MB/s)(452MiB/30002msec)
+   READ: bw=15.1MiB/s (15.8MB/s), 15.1MiB/s-15.1MiB/s (15.8MB/s-15.8MB/s), io=452MiB (474MB), run=30002-30002msec
+  write: IOPS=2454, BW=9818KiB/s (10.1MB/s)(288MiB/30017msec); 0 zone resets
+  WRITE: bw=9818KiB/s (10.1MB/s), 9818KiB/s-9818KiB/s (10.1MB/s-10.1MB/s), io=288MiB (302MB), run=30017-30017msec
+1073741824 bytes (1.0GB) copied, 9.286639 seconds, 110.3MB/s
+dd zero write 10s
+1073741824 bytes (1.0GB) copied, 13.070548 seconds, 78.3MB/s
+dd read 13s
+== /dev/vdd
+  WRITE: bw=124MiB/s (130MB/s), 124MiB/s-124MiB/s (130MB/s-130MB/s), io=1024MiB (1074MB), run=8288-8288msec
+   READ: bw=61.8MiB/s (64.8MB/s), 61.8MiB/s-61.8MiB/s (64.8MB/s-64.8MB/s), io=1024MiB (1074MB), run=16571-16571msec
+  read: IOPS=3520, BW=13.8MiB/s (14.4MB/s)(413MiB/30001msec)
+   READ: bw=13.8MiB/s (14.4MB/s), 13.8MiB/s-13.8MiB/s (14.4MB/s-14.4MB/s), io=413MiB (433MB), run=30001-30001msec
+  write: IOPS=2338, BW=9355KiB/s (9579kB/s)(274MiB/30009msec); 0 zone resets
+  WRITE: bw=9355KiB/s (9579kB/s), 9355KiB/s-9355KiB/s (9579kB/s-9579kB/s), io=274MiB (287MB), run=30009-30009msec
+1073741824 bytes (1.0GB) copied, 7.680252 seconds, 133.3MB/s
+dd zero write 8s
+1073741824 bytes (1.0GB) copied, 14.132696 seconds, 72.5MB/s
+dd read 14s
+== integrity: 1 GB urandom -> /tmp file -> vdc, vdd
+2de5e7d26e34b4ee341412fb1bb1f8e1ff26da483cb81ca4eed80ca807fa2d57  /tmp/rand
+vdc SHA2-256(stdin)= 2de5e7d26e34b4ee341412fb1bb1f8e1ff26da483cb81ca4eed80ca807fa2d57
+vdd SHA2-256(stdin)= 2de5e7d26e34b4ee341412fb1bb1f8e1ff26da483cb81ca4eed80ca807fa2d57
+stopped after 0s
+host raw: 2de5e7d26e34b4ee341412fb1bb1f8e1ff26da483cb81ca4eed80ca807fa2d57
+Image end offset: 1074135040
+hw.sensors.bcmtemp0.temp0: 62.32 degC (SoC), OK

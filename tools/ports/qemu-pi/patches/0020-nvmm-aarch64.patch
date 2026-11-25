@@ -145,7 +145,7 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +#endif
 --- /dev/null
 +++ b/target/arm/nvmm/nvmm.c
-@@ -0,0 +1,1007 @@
+@@ -0,0 +1,1037 @@
 +/*
 + * NVMM accelerator for aarch64 (DragonFly's arm64 NVMM backend).
 + *
@@ -186,6 +186,7 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +#include "nvmm_arm.h"
 +
 +#include <nvmm.h>
++#include <poll.h>
 +
 +struct AccelCPUState {
 +    struct nvmm_vcpu vcpu;
@@ -612,6 +613,35 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +}
 +
 +/*
++ * Sleep up to ns for the guest's timer.  Not qemu_cond_timedwait(): a
++ * condvar timeout is rounded up to the host's tick (hz 100 on the Pi), so
++ * a guest's 1 ms timer slept 10-20 ms.  ppoll() timeouts are exact.  Every
++ * kick sets exit_request and then sends SIG_IPI (nvmm_kick_vcpu_thread),
++ * and thread_kicked is cleared before this exec started; so with SIG_IPI
++ * blocked, a kick either shows in exit_request now or stays pending and
++ * ends the ppoll at once.  Interrupts are raised under the BQL, held here
++ * until the check.
++ */
++static void nvmm_wfi_sleep(CPUState *cpu, uint64_t ns)
++{
++    struct timespec ts = { ns / NANOSECONDS_PER_SECOND,
++                           ns % NANOSECONDS_PER_SECOND };
++    sigset_t ipi, waitmask;
++
++    sigemptyset(&ipi);
++    sigaddset(&ipi, SIG_IPI);
++    pthread_sigmask(SIG_BLOCK, &ipi, &waitmask);
++    sigdelset(&waitmask, SIG_IPI);
++    if (!qatomic_read(&cpu->exit_request) &&
++        !(cpu->interrupt_request & (CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ))) {
++        bql_unlock();
++        ppoll(NULL, 0, &ts, &waitmask);
++        bql_lock();
++    }
++    pthread_sigmask(SIG_SETMASK, &waitmask, NULL);
++}
++
++/*
 + * WFI: sleep until an interrupt, a kick, or the guest's timer.  The BQL
 + * is held, so an interrupt raised under it cannot slip in between the
 + * check and the wait.
@@ -648,7 +678,7 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +    if (ns < 200 * SCALE_US) {
 +        return;     /* sooner than a sleep and wakeup: run until it fires */
 +    }
-+    qemu_cond_timedwait_bql(cpu->halt_cond, (ns + SCALE_MS - 1) / SCALE_MS);
++    nvmm_wfi_sleep(cpu, ns);
 +}
 +
 +/* Give the kernel the CPU's interrupt lines if they changed. */

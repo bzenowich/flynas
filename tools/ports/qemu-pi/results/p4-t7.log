@@ -1,0 +1,35 @@
+boot_s=52
+[0s] apk add docker
+[19s] start cgroups + docker
+[23s] docker up: 29.9.3
+[23s] pull forgejo
+[47s] pulled forgejo
+[50s] forgejo started
+[67s] forgejo http 200 (in-guest)
+[67s] pull vaultwarden
+[97s] pulled vaultwarden
+[99s] vaultwarden started
+[102s] vaultwarden /alive 200 (in-guest)
+vaultwarden/server:1.37.2 403MB
+codeberg.org/forgejo/forgejo:11 256MB
+vw 7.41MiB / 1.92GiB 0.00%
+forgejo 131.1MiB / 1.92GiB 0.10%
+              total        used        free      shared  buff/cache   available
+Mem:           1966         359         380           0        1226        1518
+/dev/vda2                 3.6G      1.1G      2.3G  33% /
+pi fetch http://127.0.0.1:3000/ try 1 0.13s
+pi fetch http://127.0.0.1:3000/ try 2 0.12s
+pi fetch http://127.0.0.1:3000/ try 3 0.12s
+pi fetch http://127.0.0.1:3000/explore/repos try 1 0.12s
+pi fetch http://127.0.0.1:3000/explore/repos try 2 0.13s
+pi fetch http://127.0.0.1:3000/explore/repos try 3 0.12s
+pi fetch http://127.0.0.1:8080/alive try 1 0.11s
+pi fetch http://127.0.0.1:8080/alive try 2 0.11s
+pi fetch http://127.0.0.1:8080/alive try 3 0.11s
+pi fetch http://127.0.0.1:8080/ try 1 0.11s
+pi fetch http://127.0.0.1:8080/ try 2 0.12s
+pi fetch http://127.0.0.1:8080/ try 3 0.12s
+qemu RSS: 0.00123047 MB
+  8579 root       0  2489M  1299M   umtxsl   0   3:12    3:12  7.18% qemu-system-aarc
+hw.sensors.bcmtemp0.temp0: 59.89 degC (SoC), OK
+stopped after 12s
