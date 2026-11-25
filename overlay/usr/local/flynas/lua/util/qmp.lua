@@ -52,7 +52,20 @@ local function command(name, execute)
     return reply["return"] or true
 end
 
--- "running" | "paused" | ... ; nil if the VM isn't reachable
+-- Is QEMU still listening? A bare connect, no handshake: QEMU serves one
+-- QMP client at a time, so while another request holds the monitor the
+-- kernel still queues our connection (true) but no greeting comes and
+-- status() times out. Once QEMU exits the connect is refused (false).
+function _M.alive(name)
+    local sock = ngx.socket.tcp()
+    sock:settimeout(1000)
+    local ok = sock:connect(sock_addr(name))
+    if ok then sock:close() end
+    return ok and true or false
+end
+
+-- "running" | "paused" | ... ; nil if the VM isn't reachable (or its
+-- monitor is busy with another client: see alive())
 function _M.status(name)
     local sock, err = connect(name)
     if not sock then return nil, err end

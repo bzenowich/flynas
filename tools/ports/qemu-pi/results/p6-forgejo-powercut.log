@@ -1,0 +1,15 @@
+# forgepi (Forgejo app VM, NVMM) after a UI Stop at 04:39:51, 20 s after first SSO use
+# (the old Stop sent ACPI powerdown and SIGTERMed QEMU at once = power cut).
+# Read from the guest disk with debugfs -c; docker restarted the container every minute.
+# Container log, first boot after the stop:
+04:40:48 Server listening on 0.0.0.0 port 22.
+04:40:49 cmd/web.go:253:runWeb() [I] Starting Forgejo on PID: 18
+04:40:50 routers/common/db.go:30:InitDBEngine() [I] ORM engine initialization attempt #1/10...
+04:40:50 cmd/web.go:205:serveInstalled() [I] PING DATABASE sqlite3
+04:40:51 routers/init.go:139:InitWebInstalled() [I] ORM engine initialization successful!
+04:40:51 routers/init.go:71:mustInitCtx() [F] forgejo.org/services/auth/source/oauth2.Init(ctx) failed: Error while loading or creating JWT key: no valid PEM data found in /data/gitea/jwt/private.pem
+04:40:51 Received signal 15; terminating.
+# docker.log: "restarting container ... exitCode=0" every ~60 s from 04:45 on.
+# Cause: the JWT key was written at first OIDC use and still sat in the guest
+# page cache (ext4 delalloc) when QEMU was killed. Fix: api/vms.lua stop waits
+# up to 60 s for the guest to power off (qmp.alive) before the helper's force stop.

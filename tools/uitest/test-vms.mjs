@@ -197,8 +197,19 @@ try {
     if (!(await clickUntil(page, 'Resume', 'Suspend', 5)))
         throw new Error('resume did not take');
     console.log('resume: OK');
-    if (!(await clickUntil(page, 'Stop', 'Start', 5)))
-        throw new Error('stop did not take');
+    // Stop waits (in the API) up to 60 s for the guest's ACPI poweroff, and
+    // stale text can satisfy findText early, so confirm through the API.
+    await clickText(page, 'Stop');
+    let stopped = false;
+    for (let i = 0; i < 90 && !stopped; i++) {
+        await sleep(1000);
+        stopped = await page.evaluate(async () => {
+            const d = await (await fetch('/api/vms', { credentials: 'same-origin' })).json();
+            const vm = (d.vms || []).find(v => v.name === 'uitestvm');
+            return !!vm && vm.status === 'stopped';
+        });
+    }
+    if (!stopped) throw new Error('stop did not take (status not stopped after 90 s)');
     console.log('stop: OK');
 
     // Console proxy through nginx: a stopped VM's socket is gone, so the
@@ -221,7 +232,9 @@ try {
         throw new Error('console proxy unavailable path failed: ' + cmsg);
     console.log('console proxy (WebSocket upgrade): OK');
 
-    // Delete (two-click)
+    // Delete (two-click). The UI's own Stop request returns a moment after
+    // the API already reports stopped, so wait for the button.
+    if (!(await waitFor(page, 'Delete', {}, 20))) throw new Error('no Delete button after stop');
     await sleep(800);
     await clickText(page, 'Delete');
     await sleep(500);

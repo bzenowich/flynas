@@ -115,7 +115,10 @@ try {
         await sleep(1500);
         installed = await waitFor(page, 'Seafile installed', { prefix: true }, 6);
     }
-    if (!installed) throw new Error('Seafile install produced no confirmation');
+    if (!installed) {
+        await page.screenshot({ path: '/tmp/flynas-uitest/apps-fail.png' });
+        throw new Error('Seafile install produced no confirmation (see apps-fail.png; a leftover seafiletest.img gives "disk image already exists")');
+    }
     await page.screenshot({ path: '/tmp/flynas-uitest/apps-2.png' });
     console.log('one-click install: OK');
 

@@ -1,0 +1,18 @@
+[04:36:54] login (TOTP): OK
+[04:36:54] VM host: {"emulated":false,"arch":"aarch64","accel":"nvmm","available":true}
+[04:36:59] NAT network on (uplink genet0): OK
+[04:37:02 +2s] install: OK (vm id 1, 4 vCPU, 2048 MB, ip 10.77.0.101, app http://192.168.25.194:20001/)
+[04:37:06 +6s] start: OK (status running)
+[04:37:11 +11s]   http://192.168.25.194:20001/ -> no answer
+[04:39:13 +133s] first HTTP 200 from http://192.168.25.194:20001/: OK
+[04:39:28 +148s] SSO: Forgejo sends "Sign in with flynas" to https://192.168.25.194/api/oidc/authorize: OK
+[04:39:35 +155s]   hop: 307 http://192.168.25.194:20001/user/oauth2/flynas -> https://192.168.25.194/api/oidc/authorize
+[04:39:35 +155s]   hop: 302 https://192.168.25.194/api/oidc/authorize -> http://192.168.25.194:20001/user/oauth2/flynas/callback
+[04:39:35 +155s]   hop: 303 http://192.168.25.194:20001/user/oauth2/flynas/callback -> /user/link_account
+[04:39:35 +155s]   hop: 200 http://192.168.25.194:20001/user/link_account
+[04:39:35 +155s]   hop: 303 http://192.168.25.194:20001/user/link_account_signup -> /
+[04:39:35 +155s] SSO round trip: signed into Forgejo via FlyNAS (http://192.168.25.194:20001/): OK
+[04:39:51 +171s] stop: OK (status stopped, app port dead)
+[04:40:00 +180s]   http://192.168.25.194:20001/ -> no answer
+[04:45:08 +488s]   http://192.168.25.194:20001/ -> no answer
+[04:50:08 +788s]   http://192.168.25.194:20001/ -> no answer

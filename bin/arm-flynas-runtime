@@ -40,6 +40,7 @@ set -e
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 T=$REPO/tools
 WORK=${1:-$T/ports/flynas-pi}
+mkdir -p "$WORK" && WORK=$(cd "$WORK" && pwd)	# build-arm.sh changes directory
 UB=$T/host/ubin
 SYS=$T/sysroot
 CC=$UB/cc

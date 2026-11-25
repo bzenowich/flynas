@@ -953,7 +953,7 @@ CLAY_WASM_EXPORT("SetVmnet") void SetVmnet(bool e) {
 }
 
 // VM host capability, from GET /api/vms (and /api/apps) "host": QEMU
-// missing → VMs unavailable; arm64 runs guests under TCG → "emulated (slow)".
+// missing → VMs unavailable; arm64 without nvmm loaded runs guests under TCG → "emulated (slow)".
 static bool vmHostAvailable = true;
 static bool vmHostEmulated = false;
 

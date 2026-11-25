@@ -741,3 +741,47 @@ are 5–10× TCG. The GICC exits (about three per interrupt) remain the
 largest exit source, but nothing measured is bound by them. Revisit P5
 if a multi-VM soak (P7) shows interrupt-heavy guests losing throughput
 or the host's CPU going to exit handling.
+
+### P6 FlyNAS integration (2026-11-25)
+- **Code.** `util/vmhost.lua`: the arm64 host gains an `nvmm` variant
+  (`accel = "nvmm"`, `emulated = false`, same `app_cpus`) chosen when
+  `/dev/nvmm` exists (an open that fails with "Permission denied" still
+  counts: www can't open it, the helper can). `flynas-helper.c`: on
+  aarch64 with `/dev/nvmm`, `-machine virt,gic-version=2 -accel nvmm`
+  instead of `virt` + TCG. `install.sh`: `FLYNAS_NVMM=yes` adds
+  `nvmm_load` to loader.conf and kldloads nvmm when `machdep.hyp.el2=1`.
+  It is opt-in, and the Pi install does not use it: during development
+  nvmm is loaded by hand (§5, never autoload until P7 passes).
+  `bin/arm-flynas-runtime`: `ONLY=helper` with a relative `WORK` failed
+  silently (exit 1, stale tgz); `WORK` is now made absolute.
+- **Stop was a power cut.** The first Pi run passed install, 200 and
+  SSO, then Forgejo never answered after Stop/Start. Read from the guest
+  disk (`qemu-img convert` + `debugfs -c`), Forgejo exited at every start
+  with "no valid PEM data found in /data/gitea/jwt/private.pem"
+  (`results/p6-forgejo-powercut.log`). The API sent ACPI powerdown and
+  the helper SIGTERMed QEMU at once (SIGKILL after 3 s), so the key
+  Forgejo had written 20 s earlier was still in the guest's page cache.
+  The TCG runs had stopped 20 min after first use, after writeback. Not
+  an NVMM bug, and x86 had the same exposure. Fix in `api/vms.lua`:
+  Stop waits up to 60 s for the guest to power off before the helper's
+  force stop (Alpine with acpid powers off in 2 s; Forgejo in ~15 s).
+  QMP serves one client at a time, so a busy monitor (no greeting) is
+  not "stopped": `qmp.alive()` (bare connect) decides that, both for the
+  wait and for the VMs list. The VM UI tests now confirm Stop through
+  the API; their text check had matched stale text and never waited.
+- **Pi, `test-pi-vms.mjs` with `ACCEL=nvmm`** (`results/p6-ui-forgejo2.log`):
+
+  | step | NVMM | TCG (T8) |
+  |---|---|---|
+  | install (4 vCPU, 2 GB) | 1 s | — |
+  | first HTTP 200 after Start (fresh guest, docker pull) | **146 s** | ~1000 s |
+  | SSO round trip via FlyNAS OIDC | OK | OK |
+  | Stop (graceful) | ~15 s | instant (force) |
+  | Start → HTTP 200 again | **62 s** | 556–622 s |
+
+- **x86 `run-all.sh`: 7/7** (`results/p6-x86-suite5.log`). An earlier
+  Seafile failure was a leftover `seafiletest.img` from an aborted run
+  ("disk image already exists"); the test now saves a screenshot.
+- **P6 exit test: passed.** Forgejo installed from the UI reaches its
+  first 200 in 146 s (goal: under 5 min); stop/start/delete and SSO pass
+  on the Pi under NVMM; x86 suite 7/7.

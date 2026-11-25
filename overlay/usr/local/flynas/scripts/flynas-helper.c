@@ -1189,13 +1189,16 @@ static int do_ntp(const char *server)
 
 /* The helper is compiled per architecture (cc on x86_64, cross-built for
  * the Pi by bin/arm-flynas-runtime), so the QEMU flavour is chosen at
- * compile time: x86_64 runs q35 guests under NVMM; aarch64 has no NVMM
- * backend yet and runs `virt` guests under TCG (pure emulation, slow) with
- * edk2 UEFI firmware in pflash. See docs/qemu.md T8. */
+ * compile time: x86_64 runs q35 guests under NVMM; aarch64 runs `virt`
+ * guests with edk2 UEFI firmware in pflash, under NVMM when the arm64
+ * backend is loaded (/dev/nvmm exists: the admin or rc.conf loaded it;
+ * the helper does not, see docs/hypervisor.md P6) and under TCG (pure
+ * emulation, slow) otherwise. See docs/qemu.md T8. */
 #if defined(__aarch64__)
 #define QEMU_CMD "/usr/local/bin/qemu-system-aarch64"
 #define QEMU_EFI_CODE "/usr/local/share/qemu/edk2-aarch64-code.fd"
 #define QEMU_EFI_VARS "/usr/local/share/qemu/edk2-arm-vars.fd"
+#define NVMM_DEV "/dev/nvmm"
 #else
 #define QEMU_CMD "/usr/local/bin/qemu-system-x86_64"
 #endif
@@ -1549,7 +1552,8 @@ static void vmseed_cleanup(const char *name)
 
 /* vmstart <name> <cpus> <ram_mb> <imagepath> <tap> <mac|-> <iso|->:
  * load nvmm, bring up the tap, launch QEMU daemonized under NVMM
- * (aarch64: no nvmm; TCG on the `virt` machine with UEFI pflash). */
+ * (aarch64: the `virt` machine with UEFI pflash, NVMM when loaded, else
+ * TCG). */
 static int do_vmstart(char *argv[])
 {
     const char *name = argv[2], *cpus = argv[3], *ram = argv[4];
@@ -1560,6 +1564,7 @@ static int do_vmstart(char *argv[])
     char seedpath[600], seeddrivebuf[640];
 #if defined(__aarch64__)
     char efivars[600], codebuf[700], varsbuf[700], cdbuf[600];
+    int use_nvmm;
 #endif
     int have_seed;
     struct stat st;
@@ -1608,6 +1613,8 @@ static int do_vmstart(char *argv[])
         die("no UEFI firmware (" QEMU_EFI_CODE ")");
     vm_efivars_path(image, name, efivars, sizeof(efivars));
     vm_efivars_init(efivars);
+    /* stat, not access(): the helper is setuid and the device is root's */
+    use_nvmm = stat(NVMM_DEV, &st) == 0 && S_ISCHR(st.st_mode);
 #else
     /* NVMM accelerator (idempotent; ignore "already loaded") */
     char *kld[] = { "kldload", "nvmm", NULL };
@@ -1657,9 +1664,15 @@ static int do_vmstart(char *argv[])
     int n = 0;
 #if defined(__aarch64__)
     a[n++] = "qemu-system-aarch64";
-    a[n++] = "-machine"; a[n++] = "virt";
     a[n++] = "-cpu"; a[n++] = "cortex-a72";
-    a[n++] = "-accel"; a[n++] = "tcg,thread=multi,tb-size=256";
+    if (use_nvmm) {
+        /* Stage A: QEMU's GICv2 model, the vCPU's IRQ line in HCR_EL2.VI */
+        a[n++] = "-machine"; a[n++] = "virt,gic-version=2";
+        a[n++] = "-accel"; a[n++] = "nvmm";
+    } else {
+        a[n++] = "-machine"; a[n++] = "virt";
+        a[n++] = "-accel"; a[n++] = "tcg,thread=multi,tb-size=256";
+    }
     snprintf(codebuf, sizeof(codebuf),
         "if=pflash,format=raw,unit=0,readonly=on,file=%s", QEMU_EFI_CODE);
     snprintf(varsbuf, sizeof(varsbuf),

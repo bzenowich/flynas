@@ -7,6 +7,7 @@ local vmhost = require("util.vmhost")
 
 local DB_PATH = "/usr/local/flynas/flynas.db"
 local RUN_DIR = "/var/run/flynas"
+local STOP_WAIT = 60            -- seconds a Stop waits for the guest to power off
 
 local _M = {}
 
@@ -33,7 +34,11 @@ end
 -- www can't read.
 local function live_status(vm)
     local st = qmp.status(vm.name)
-    if not st then return "stopped" end
+    if not st then
+        -- Busy monitor (e.g. a Stop waiting on the guest) is not stopped.
+        if qmp.alive(vm.name) then return vm.status == "suspended" and "suspended" or "running" end
+        return "stopped"
+    end
     if st == "paused" then return "suspended" end
     if st == "running" then return "running" end
     return st
@@ -224,7 +229,8 @@ function _M.start(id)
     json.response({ status = "running" })
 end
 
--- POST /api/vms/:id/stop  (graceful ACPI, then helper force-stops + cleans up)
+-- POST /api/vms/:id/stop  (ACPI powerdown, wait for poweroff, then the helper
+-- force-stops whatever is left and cleans up)
 function _M.stop(id)
     local conn = open_db()
     local vm = conn:query_one("SELECT * FROM vms WHERE id = ?", id)
@@ -233,7 +239,27 @@ function _M.stop(id)
         json.response({ error = "vm not found" }, 404)
         return
     end
-    qmp.powerdown(vm.name)        -- best effort; guest may ignore
+    -- ACPI powerdown, then wait for the guest to power off (QEMU exits and
+    -- its QMP socket stops answering) before the helper force-stops and
+    -- cleans up. Without the wait the helper's SIGTERM landed at once and
+    -- every Stop was a power cut: a Forgejo guest stopped 20 s after first
+    -- use lost its just-written JWT key to ext4 delayed allocation and
+    -- crash-looped on every later boot. A paused guest can't see the
+    -- button, so it is force-stopped as before.
+    -- The monitor serves one client at a time and the VMs page polls it,
+    -- so a busy moment is retried rather than taken as "no guest".
+    local pressed = false
+    for _ = 1, 3 do
+        local st = qmp.status(vm.name)
+        if st == "running" then pressed = qmp.powerdown(vm.name) and true end
+        if pressed or st or not qmp.alive(vm.name) then break end
+    end
+    if pressed then
+        for _ = 1, STOP_WAIT do
+            ngx.sleep(1)
+            if not qmp.alive(vm.name) then break end
+        end
+    end
     local ok, err = exec.vm_stop(vm.name, vm_tap(vm))
     if not ok then
         conn:close()

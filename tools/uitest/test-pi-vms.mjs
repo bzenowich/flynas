@@ -7,7 +7,8 @@
 // Then it checks Stop (port goes dead), Start again (200 again), and Delete,
 // unless KEEP=1. Prints the timings from the Install click.
 //   APP=Forgejo  APP_VM=forgepi  APP_WAIT_MIN=120  KEEP=0  NAT_OFF=1  RESUME=0
-//   APP_CPUS (expected vCPUs; default 4 on an emulated/TCG host, else the template's)
+//   APP_CPUS (expected vCPUs; default 4 on an aarch64 host, TCG or NVMM, else the template's)
+//   ACCEL (expected host accel, e.g. nvmm or tcg; unchecked when unset)
 // CLEANUP=1 only stops and deletes $APP_VM through the API, then exits
 // (CLEANUP_STOP_ONLY=1: stop it and keep it).
 // Screenshots go to $SHOTS (default /tmp/flynas-uitest).
@@ -117,6 +118,18 @@ async function vmRow(page) {
     return (Array.isArray(vms) ? vms : []).find(v => v.name === VM);
 }
 
+// Stop waits (in the API) up to 60 s for the guest's ACPI poweroff, and
+// stale text can satisfy findText early, so confirm through the API.
+async function stopVm(page) {
+    await clickText(page, 'Stop');
+    for (let i = 0; i < 90; i++) {
+        await sleep(1000);
+        const v = await vmRow(page);
+        if (v && v.status === 'stopped') return true;
+    }
+    return false;
+}
+
 // Node-side HTTP probe of the app's port-forward (what a LAN client sees).
 async function httpCode(url) {
     try {
@@ -192,11 +205,13 @@ try {
     if (!(r.data && r.data.host && r.data.host.available))
         throw new Error(`VM host not available: ${JSON.stringify(r.data && r.data.host)}`);
     log(`VM host: ${JSON.stringify(r.data.host)}`);
+    if (process.env.ACCEL && r.data.host.accel !== process.env.ACCEL)
+        throw new Error(`host accel is ${r.data.host.accel}, expected ${process.env.ACCEL}`);
     const names = r.data.apps.map(a => a.name).sort((a, b) => a.localeCompare(b));
-    // Under TCG FlyNAS gives app VMs 4 vCPUs (util/vmhost.lua app_cpus);
+    // On arm64 (TCG or NVMM) FlyNAS gives app VMs 4 vCPUs (util/vmhost.lua app_cpus);
     // the catalog reports it and install must use it. APP_CPUS overrides.
     const tplApp = r.data.apps.find(a => a.name === APP);
-    const wantCpus = Number(process.env.APP_CPUS || (r.data.host.emulated ? 4 : (tplApp && tplApp.default_cpus)));
+    const wantCpus = Number(process.env.APP_CPUS || (r.data.host.arch === 'aarch64' ? 4 : (tplApp && tplApp.default_cpus)));
     if (tplApp && tplApp.default_cpus !== wantCpus)
         throw new Error(`catalog says ${APP} default_cpus=${tplApp.default_cpus}, expected ${wantCpus}`);
     const idx = names.indexOf(APP);
@@ -312,7 +327,7 @@ try {
     // Stop, Start again, 200 again
     await login(page);   // the session may have lapsed during the wait
     await gotoVMs(page);
-    if (!(await clickUntil(page, 'Stop', 'Start', 5))) throw new Error('stop did not take');
+    if (!(await stopVm(page))) throw new Error('stop did not take');
     vm = await vmRow(page);
     if (vm.status !== 'stopped') throw new Error(`status after Stop: ${vm.status}`);
     if ((await httpCode(appUrl)) === 200) throw new Error('app still answers after Stop');
@@ -327,7 +342,8 @@ try {
     if (!KEEP) {
         await login(page);
         await gotoVMs(page);
-        if (!(await clickUntil(page, 'Stop', 'Start', 5))) throw new Error('final stop did not take');
+        if (!(await stopVm(page))) throw new Error('final stop did not take');
+        if (!(await waitFor(page, 'Delete', {}, 20))) throw new Error('no Delete button after stop');
         await sleep(800);
         await clickText(page, 'Delete');
         await sleep(500);

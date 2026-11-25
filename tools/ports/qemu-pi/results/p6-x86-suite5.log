@@ -1,0 +1,74 @@
+tunnel up (health OK), TOTP loaded
+
+=== network (test-network.mjs) ===
+login: OK
+network page renders config: OK
+static mode inputs: OK
+apply arming + disarm: OK
+timezone save via UI: OK
+NTP enable/disable via UI: OK
+ALL OK
+
+=== monitoring (test-monitoring.mjs) ===
+login: OK
+monitoring page renders: OK
+add monitor: OK
+monitor goes up: OK
+pause/resume: OK
+add channel: OK
+assign channel to monitor: OK
+delete channel: OK
+delete monitor: OK
+ALL OK
+
+=== vms (test-vms.mjs) ===
+login: OK
+VMs page renders: OK
+NAT network enable: OK
+create VM: OK
+add port-forward: OK
+remove port-forward: OK
+start VM (QEMU/NVMM): OK
+serial console open/close: OK
+suspend: OK
+resume: OK
+stop: OK
+console proxy (WebSocket upgrade): OK
+delete VM: OK
+NAT network disable: OK
+ALL OK
+
+=== apps (test-apps.mjs) ===
+login: OK
+catalog renders: OK
+one-click install: OK
+installed VM appears on VMs page: OK
+cleanup delete: OK
+ALL OK
+
+=== oidc (test-oidc.mjs) ===
+authorize bounce → /?return=<authorize>: OK
+handoff → /oidc-cb-probe?code=a8158714…&state=uitest-state-7Z9: OK
+open-redirect guard (//evil rejected, stayed on dashboard): OK
+ALL OK
+
+=== sso-ui (test-sso-ui.mjs) ===
+login: OK
+SSO card + client listed: OK
+matrix opened, target ungranted: OK
+grant created (DB role=user): OK
+role toggle (DB role=admin): OK
+grant revoked (DB empty): OK
+ALL OK
+
+=== accounts (test-accounts.mjs) ===
+login: OK
+accounts page renders users + groups: OK
+add user via UI: OK
+group membership toggle: OK
+SSH toggle: OK
+ALL OK
+
+========================================
+PASSED: 7   FAILED: 0
+all green
