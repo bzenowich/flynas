@@ -618,3 +618,64 @@ work. P2 and P1 carry most of the risk.
   - `s2test -3 -T 60`: **60000 ticks in 59.9997 s (−0.30 ms), worst
     handling latency 29 µs**, 60000 HALTED exits. The §4 exit test
     passes.
+
+### P4 QEMU accelerator (2026-11-25)
+- **Code.** `target/arm/nvmm/nvmm.c` (~1000 lines, modelled on
+  `target/arm/hvf/hvf.c`), meson and virt glue: QEMU patch
+  `tools/ports/qemu-pi/patches/0020-nvmm-aarch64.patch`. Edit the tree in
+  `build/qemu-9.2.4`, then `sh tools/ports/qemu-pi/mkpatch-nvmm.sh`
+  regenerates the patch. For a quick test, `ninja -j2
+  qemu-system-aarch64` in `build/qemu-obj` takes seconds; copy the
+  stripped binary to the Pi and run it with `-L /usr/local/share/qemu`.
+- **Use:** `-M virt,gic-version=2 -accel nvmm -cpu cortex-a72`.
+  `vm.sh` takes `ACCEL=nvmm`.
+- **Exit counters.** `debug.nvmm_exits.*` (module sysctls; writable, so
+  they can be zeroed): one per exit cause, `user` for exits that reach
+  QEMU, `mem_rep` for an MMIO exit at the same gpa and pc as the last
+  one, and `last_gpa`/`last_pc`/`last_esr`. A stuck guest shows up as
+  `mem_rep` climbing; `last_pc` plus QMP `info registers` (which also
+  kicks the vCPU) finds the instruction.
+- **Three QEMU bugs, all "env and the kernel disagree":**
+  1. **Replayed MMIO after a device sync (Linux boot 19 s → 1 s).**
+     virtio-pci's `device_status` write calls `cpu_synchronize_state()`
+     from inside the MMIO callback. That copied the registers into env
+     *before* `nvmm_assist_mem()` advanced PC, and marked env dirty. The
+     next entry wrote the old PC back and the guest repeated the store.
+     Fix: after the assist, if the callback made env dirty, read the
+     registers again.
+  2. **edk2 hang on pflash (ROMD).** A flash command takes the pflash
+     region out of ROMD mode, so its reads must trap. QEMU's listener
+     skipped the `region_del` for a non-RAM, non-ROMD section, so the
+     stage-2 mapping stayed and edk2 polled the status register forever
+     (12 M exits, `last_gpa` 0x04000000). Fix: unmap on `region_del` for
+     any `rom_device`, quietly when it is already unmapped.
+  3. **Secondary CPUs never came up (smp > 1).** `post_reset` pushes the
+     registers into the kernel and clears dirty. A powered-off vCPU then
+     waits in the thread's idle loop and never enters
+     `nvmm_vcpu_exec()`. PSCI CPU_ON rewrites env from the work queue,
+     but nothing marked it dirty. The vCPU started from the kernel's
+     stale state at PC 0 and looped in the vector table (PC 0x200).
+     Fix: the thread loop sets `was_halted` whenever the CPU is halted,
+     so the first exec after CPU_ON flushes env.
+- **Boot.** Alpine aarch64 cloud image, edk2, kept disk, cloud-init off:
+  **50 s** to ssh at smp 1 and at smp 4 / 2 GB (TCG: ~200 s at smp 4,
+  322 s at smp 1). Netboot kernel to an initramfs shell: 1.0 s.
+- **T4, CPU** (smp 1, 1 GB; native = the Pi host):
+
+  | | NVMM guest | native | TCG guest |
+  |---|---|---|---|
+  | `xz -6 -T1` | 11.32 s | 9.9 s | 105.4 s (smp 4) |
+  | `gzip -6` | 1.49 s | 1.2 s | 16.55 s (smp 4) |
+  | `bzip2 -9` | 6.20 s | 5.8 s | |
+  | `xz -d` | 0.28 s | 0.32 s | |
+  | openssl sha256, 16 KB | 108 MB/s | 83 MB/s | |
+  | 7z b, mmt1 | 1232 MIPS | | 139 MIPS |
+  | `apk add` (6 pkgs, slirp) | 4 s | | 200 s |
+
+  The guest is within 5–20% of native (sha256 is faster in the guest:
+  its OpenSSL uses the ARMv8 crypto extensions). SMP scales: 4 parallel
+  `gzip -6` of 64 MB take 12 s against 10 s for one.
+- **Exit profile** (CPU-bound guest, 1 kHz tick): ~4000 exits/s reach
+  QEMU. Each tick is one VTIMER exit plus about three GICv2 CPU-interface
+  accesses (IAR at 0x0801000C, EOIR at 0x08010010). Stage B (P5) would
+  remove the GICC exits; see the P5 decision below.

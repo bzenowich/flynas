@@ -145,7 +145,7 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +#endif
 --- /dev/null
 +++ b/target/arm/nvmm/nvmm.c
-@@ -0,0 +1,1000 @@
+@@ -0,0 +1,1007 @@
 +/*
 + * NVMM accelerator for aarch64 (DragonFly's arm64 NVMM backend).
 + *
@@ -916,6 +916,13 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +            if (r == EXCP_DEBUG) {
 +                cpu_handle_guest_debug(cpu);
 +            }
++        }
++        if (cpu->halted) {
++            /*
++             * A powered-off vCPU idles here, not in nvmm_vcpu_exec, and
++             * CPU_ON rewrites env from this thread's work queue.
++             */
++            cpu->accel->was_halted = true;
 +        }
 +        while (cpu_thread_is_idle(cpu)) {
 +            qemu_cond_wait_bql(cpu->halt_cond);
