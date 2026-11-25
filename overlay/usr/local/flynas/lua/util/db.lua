@@ -58,7 +58,7 @@ function _M.open(path)
         return nil, msg
     end
 
-    local self = setmetatable({ _db = handle[0] }, mt)
+    local self = setmetatable({ _db = handle[0], _h = handle }, mt)
 
     -- Wait for a writer (nginx workers, the monitor timers) instead of
     -- failing at once with SQLITE_BUSY; a failed session lookup used to
@@ -78,11 +78,18 @@ function _M.open(path)
     return self
 end
 
+-- close() and the finalizer share handle[0]: closing must clear it, or
+-- the finalizer closes the same pointer again later. By then malloc has
+-- usually handed that address to a newer connection, which gets closed
+-- under its owner (SQLITE_MISUSE, then a NULL read in worker 0 every few
+-- hours: the monitor timer opens and closes a connection every 10 s).
 function _M:close()
-    if self._db ~= nil then
-        lib.sqlite3_close(self._db)
-        self._db = nil
+    local h = self._h
+    if h[0] ~= nil then
+        lib.sqlite3_close(h[0])
+        h[0] = nil
     end
+    self._db = nil
 end
 
 function _M:exec(sql)
