@@ -785,3 +785,38 @@ or the host's CPU going to exit handling.
 - **P6 exit test: passed.** Forgejo installed from the UI reaches its
   first 200 in 146 s (goal: under 5 min); stop/start/delete and SSO pass
   on the Pi under NVMM; x86 suite 7/7.
+
+### P7 soak (2026-11-25)
+
+`tools/ports/qemu-pi/pi/soak.sh 12 500` on the Pi (kernel #2 P2 build,
+`nvmm.ko` kldloaded by hand, 4 GB swap on vn0); log
+`results/p7-soak.log`. Two Alpine guests under NVMM (A and B, 4 vCPU
+each on 4 cores) run `soak-guest.sh`: 128 MB of urandom written with
+fsync, caches dropped, read back and compared by sha256, forever, over 7
+distinct regions. After each verified write the guest records the region
+and hash; after a restart it re-checks that region first
+(`resume-check`).
+
+- **12 h, 05:31–17:34 UTC.** Final status per guest (iterations, ok,
+  mismatches, guest dmesg errors): A `50 1490 0 0`, B `140 1488 0 0`.
+  The ok counts include every resume check. No mismatches.
+- **15 × kill -9 of a QEMU** every 45 min during the write loop,
+  alternating A and B. Each guest was back up in 21–33 s (13 of 17
+  boots in 27 s) and its last fsynced region verified.
+- **500 VM create/run/destroy cycles** in 1438 s, 0 failed.
+- **Host:** no panic, no hang, 0 suspicious dmesg lines, nvmm still
+  loaded, 526,581,754 user exits. Peak SoC temperature 73 °C (the
+  2.4 A supply held at 1200 MHz).
+- **Memory pressure was weaker than intended.** The hourly round filled a
+  tmpfs, but `mount_tmpfs` capped it at its ~4 GB default, which fit
+  beside the guests, so swap use barely moved (22–29 k blocks). A manual
+  round with `mount_tmpfs -s 5632m` and 5.5 GB filled pushed ~2 GB of
+  guest and host memory to swap. Both QEMUs survived and both guests
+  stayed clean (A 174, B 172 ok, 0 mismatches). `soak.sh` now sizes the
+  tmpfs explicitly for the next run.
+- An unrelated find during the run: FlyNAS's nginx worker 0 segfaulted
+  every ~2h38m on the Pi (and ~18/day on x86 since 2026-10-02). It was a
+  SQLite double close in `lua/util/db.lua`, fixed in dfly `7be3dc2`, with
+  no crash on either host in the 5 h after the fix.
+- **P7 exit test: passed.** Per §5, autoloading nvmm on the Pi
+  (`nvmm_load="YES"`) is now allowed; that is a separate decision.
