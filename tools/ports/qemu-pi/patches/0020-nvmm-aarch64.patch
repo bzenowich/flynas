@@ -1,8 +1,10 @@
-NVMM accelerator for aarch64 hosts (DragonFly arm64 NVMM, stage A).
+NVMM accelerator for aarch64 hosts (DragonFly arm64 NVMM).
 target/arm/nvmm/nvmm.c follows target/i386/nvmm (accel, memory listener)
 and target/arm/hvf (run loop, PSCI, WFI, vtimer).  virt: GICv2 only, no
 PMU, no EL2/EL3/MTE, PA bits clamped to the kernel's IPA width.  See
-dfly/docs/hypervisor.md §3.6 and §7 (P4).
+dfly/docs/hypervisor.md §3.6 and §7 (P4).  Stage B: nvmm-gic.c, the
+in-kernel GICv2 (§3.5).  nvmm-vdev.c: the kernel's virtio-mmio net/blk
+devices (§3.7), with its -object type in qapi/qom.json.
 
 --- a/meson.build
 +++ b/meson.build
@@ -58,6 +60,15 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
  #include "sysemu/qtest.h"
  #include "hw/loader.h"
  #include "qapi/error.h"
+@@ -773,7 +775,7 @@
+     int revision;
+ 
+     if (vms->gic_version == VIRT_GIC_VERSION_2) {
+-        gictype = gic_class_name();
++        gictype = nvmm_arm_vgic() ? "nvmm-arm-gic" : gic_class_name();
+     } else {
+         gictype = gicv3_class_name();
+     }
 @@ -2004,6 +2006,9 @@
          /* KVM w/o kernel irqchip can only deal with GICv2 */
          gics_supported |= VIRT_GIC_VERSION_2_MASK;
@@ -115,14 +126,70 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
              object_property_set_bool(cpuobj, "pmu", false, NULL);
          }
  
+--- a/qapi/qom.json
++++ b/qapi/qom.json
+@@ -1070,6 +1070,37 @@
+ 
+ 
+ ##
++# @NvmmVdevProperties:
++#
++# An in-kernel virtio-mmio device of an NVMM arm64 guest (FlyNAS).
++#
++# @dev: net or blk
++#
++# @ifname: net: the tap interface
++#
++# @file: blk: the backing regular file
++#
++# @mac: net: the guest MAC address
++#
++# @serial: blk: the GET_ID serial
++#
++# @readonly: blk: read-only disk (default: false)
++#
++# @slot: the virt board's virtio-mmio transport (0-31)
++#
++# Since: 9.2
++##
++{ 'struct': 'NvmmVdevProperties',
++  'data': { 'dev': 'str',
++            '*ifname': 'str',
++            '*file': 'str',
++            '*mac': 'str',
++            '*serial': 'str',
++            '*readonly': 'bool',
++            '*slot': 'uint32' } }
++
++
++##
+ # @ObjectType:
+ #
+ # Features:
+@@ -1115,6 +1146,7 @@
+     { 'name': 'memory-backend-memfd',
+       'if': 'CONFIG_LINUX' },
+     'memory-backend-ram',
++    'nvmm-vdev',
+     { 'name': 'memory-backend-shm',
+       'if': 'CONFIG_POSIX' },
+     'pef-guest',
+@@ -1190,6 +1222,7 @@
+       'memory-backend-memfd':       { 'type': 'MemoryBackendMemfdProperties',
+                                       'if': 'CONFIG_LINUX' },
+       'memory-backend-ram':         'MemoryBackendProperties',
++      'nvmm-vdev':                  'NvmmVdevProperties',
+       'memory-backend-shm':         { 'type': 'MemoryBackendShmProperties',
+                                       'if': 'CONFIG_POSIX' },
+       'pr-manager-helper':          { 'type': 'PrManagerHelperProperties',
 --- /dev/null
 +++ b/target/arm/nvmm/meson.build
 @@ -0,0 +1,2 @@
-+arm_system_ss.add(when: 'CONFIG_NVMM', if_true: files('nvmm.c'))
++arm_system_ss.add(when: 'CONFIG_NVMM', if_true: files('nvmm.c', 'nvmm-gic.c', 'nvmm-vdev.c'))
 +arm_system_ss.add(when: 'CONFIG_NVMM', if_true: nvmm)
 --- /dev/null
 +++ b/target/arm/nvmm/nvmm_arm.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,29 @@
 +/*
 + * NVMM accelerator for aarch64: what the board code needs.
 + *
@@ -135,17 +202,26 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +#ifdef CONFIG_NVMM
 +/* Guest physical address bits the kernel's stage 2 covers. */
 +int nvmm_arm_get_ipa_bits(void);
++/* The kernel's GIC (nvmm-arm-gic) is used: decided at accel init. */
++bool nvmm_arm_vgic(void);
++bool nvmm_arm_vgic_configured(void);
++/* nvmm_machine_configure() on the machine: 0 or -1 with errno. */
++int nvmm_arm_mach_conf(uint64_t op, void *conf);
 +#else
 +static inline int nvmm_arm_get_ipa_bits(void)
 +{
 +    return 64;
++}
++static inline bool nvmm_arm_vgic(void)
++{
++    return false;
 +}
 +#endif
 +
 +#endif
 --- /dev/null
 +++ b/target/arm/nvmm/nvmm.c
-@@ -0,0 +1,1102 @@
+@@ -0,0 +1,1138 @@
 +/*
 + * NVMM accelerator for aarch64 (DragonFly's arm64 NVMM backend).
 + *
@@ -205,6 +281,29 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +static struct nvmm_machine nvmm_mach;
 +static uint64_t nvmm_voff;              /* the machine's CNTVOFF */
 +static Error *nvmm_migration_blocker;
++static bool nvmm_vgic;                  /* Stage B: nvmm-arm-gic */
++static bool nvmm_vgic_done;             /* its VGIC op succeeded */
++
++bool nvmm_arm_vgic(void)
++{
++    return nvmm_vgic;
++}
++
++bool nvmm_arm_vgic_configured(void)
++{
++    return nvmm_vgic_done;
++}
++
++int nvmm_arm_mach_conf(uint64_t op, void *conf)
++{
++    if (nvmm_machine_configure(&nvmm_mach, op, conf) == -1) {
++        return -1;
++    }
++    if (op == NVMM_AARCH64_MACH_CONF_VGIC) {
++        nvmm_vgic_done = true;
++    }
++    return 0;
++}
 +
 +int nvmm_enabled(void)
 +{
@@ -853,7 +952,9 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +            break;
 +        }
 +        nvmm_flush(cpu);
-+        nvmm_sync_lines(cpu);
++        if (!nvmm_vgic) {
++            nvmm_sync_lines(cpu);
++        }
 +        r = nvmm_vcpu_run(&nvmm_mach, vcpu);
 +        qatomic_set(&qcpu->in_run, false);
 +        if (r == -1) {
@@ -864,7 +965,9 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +            ret = -1;
 +            break;
 +        }
-+        nvmm_sync_vtimer(cpu, exit);
++        if (!nvmm_vgic) {
++            nvmm_sync_vtimer(cpu, exit);
++        }
 +        ret = nvmm_handle_exit(cpu, exit);
 +        if (cpu->halted) {
 +            ret = EXCP_HLT;     /* PSCI CPU_OFF, SYSTEM_OFF/RESET */
@@ -1215,6 +1318,15 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +        error_report("NVMM: the kernel reports no counter frequency");
 +        return -EPROGMISMATCH;
 +    }
++    /*
++     * Stage B unless QEMU_NVMM_VGIC=0: the kernel emulates the GIC and
++     * runs WFI and the guest's timer; QEMU's lines go to it by the IRQ op.
++     */
++    if ((nvmm_cap.arch.mach_conf_support &
++         (1ULL << (NVMM_AARCH64_MACH_CONF_VGIC - NVMM_MACH_CONF_MD_BEGIN))) &&
++        g_strcmp0(g_getenv("QEMU_NVMM_VGIC"), "0") != 0) {
++        nvmm_vgic = true;
++    }
 +    if (nvmm_machine_create(&nvmm_mach) == -1) {
 +        err = errno;
 +        error_report("NVMM: machine_create: %s", strerror(err));
@@ -1248,3 +1360,436 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +}
 +
 +type_init(nvmm_type_init);
+--- /dev/null
++++ b/target/arm/nvmm/nvmm-gic.c
+@@ -0,0 +1,157 @@
++/*
++ * The GICv2 of an NVMM guest, in the host kernel (Stage B of
++ * dfly/docs/hypervisor.md §3.5): the distributor is emulated by nvmm.ko,
++ * the guest's CPU interface is the hardware's virtual CPU interface.
++ * This device only gives the kernel its addresses and forwards QEMU's
++ * interrupt lines (as kvm-arm-gic does for KVM).
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "qemu/module.h"
++#include "migration/blocker.h"
++#include "sysemu/sysemu.h"
++#include "hw/sysbus.h"
++#include "hw/intc/arm_gic_common.h"
++#include "qom/object.h"
++#include "nvmm_arm.h"
++
++#include <nvmm.h>
++
++#define TYPE_NVMM_ARM_GIC "nvmm-arm-gic"
++
++typedef struct NVMMARMGICClass {
++    ARMGICCommonClass parent_class;
++    DeviceRealize parent_realize;
++    ResettablePhases parent_phases;
++} NVMMARMGICClass;
++
++DECLARE_OBJ_CHECKERS(GICState, NVMMARMGICClass, NVMM_ARM_GIC, TYPE_NVMM_ARM_GIC)
++
++/* The kernel owns the guest's virtual timer interrupt. */
++#define NVMM_GIC_VTIMER_PPI 27
++
++static Notifier nvmm_gic_done;
++static GICState *nvmm_gic;
++
++/*
++ * irq numbering of arm_gic_common: SPIs 0 .. num_irq - 33 (INTID + 32),
++ * then 32 internal interrupts per CPU.
++ */
++static void nvmm_arm_gic_set_irq(void *opaque, int irq, int level)
++{
++    GICState *s = opaque;
++    struct nvmm_aarch64_conf_irq c = { 0 };
++    int nspi = s->num_irq - GIC_INTERNAL;
++
++    if (irq < nspi) {
++        c.intid = irq + GIC_INTERNAL;
++    } else {
++        irq -= nspi;
++        c.cpuid = irq / GIC_INTERNAL;
++        c.intid = irq % GIC_INTERNAL;
++        if (c.intid == NVMM_GIC_VTIMER_PPI || c.intid < GIC_NR_SGIS) {
++            return;
++        }
++    }
++    c.level = level ? 1 : 0;
++    if (nvmm_arm_mach_conf(NVMM_AARCH64_MACH_CONF_IRQ, &c) != 0) {
++        error_report_once("nvmm-arm-gic: IRQ %u: %s", c.intid,
++                          strerror(errno));
++    }
++}
++
++/* The board has mapped the regions: hand the kernel their addresses. */
++static void nvmm_arm_gic_machine_done(Notifier *n, void *data)
++{
++    GICState *s = nvmm_gic;
++    struct nvmm_aarch64_conf_vgic c = { 0 };
++
++    c.dist_gpa = s->iomem.addr;
++    c.cpu_gpa = s->cpuiomem[0].addr;
++    c.nirqs = s->num_irq;
++    if (nvmm_arm_mach_conf(NVMM_AARCH64_MACH_CONF_VGIC, &c) != 0) {
++        error_report("nvmm-arm-gic: VGIC at %#" PRIx64 "/%#" PRIx64 ": %s",
++                     c.dist_gpa, c.cpu_gpa, strerror(errno));
++        exit(1);
++    }
++}
++
++static void nvmm_arm_gic_reset_hold(Object *obj, ResetType type)
++{
++    NVMMARMGICClass *ngc = NVMM_ARM_GIC_GET_CLASS(obj);
++    struct nvmm_aarch64_conf_reset c = { 0 };
++
++    if (ngc->parent_phases.hold) {
++        ngc->parent_phases.hold(obj, type);
++    }
++    /* Not before the VGIC op: the first reset precedes machine_done. */
++    if (nvmm_arm_vgic_configured()) {
++        nvmm_arm_mach_conf(NVMM_AARCH64_MACH_CONF_RESET, &c);
++    }
++}
++
++static void nvmm_arm_gic_realize(DeviceState *dev, Error **errp)
++{
++    GICState *s = NVMM_ARM_GIC(dev);
++    NVMMARMGICClass *ngc = NVMM_ARM_GIC_GET_CLASS(s);
++    Error *local_err = NULL;
++
++    ngc->parent_realize(dev, &local_err);
++    if (local_err) {
++        error_propagate(errp, local_err);
++        return;
++    }
++    if (s->security_extn || s->virt_extn) {
++        error_setg(errp, "the NVMM in-kernel GIC has neither the security "
++                   "nor the virtualization extensions");
++        return;
++    }
++    if (s->num_cpu > 8) {
++        error_setg(errp, "the NVMM in-kernel GIC is a GICv2: 8 CPUs at most");
++        return;
++    }
++    if (nvmm_gic != NULL) {
++        error_setg(errp, "only one nvmm-arm-gic");
++        return;
++    }
++    error_setg(&s->migration_blocker, "nvmm-arm-gic: no migration");
++    if (migrate_add_blocker(&s->migration_blocker, errp) < 0) {
++        return;
++    }
++    gic_init_irqs_and_mmio(s, nvmm_arm_gic_set_irq, NULL, NULL);
++    nvmm_gic = s;
++    nvmm_gic_done.notify = nvmm_arm_gic_machine_done;
++    qemu_add_machine_init_done_notifier(&nvmm_gic_done);
++}
++
++static void nvmm_arm_gic_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++    NVMMARMGICClass *ngc = NVMM_ARM_GIC_CLASS(klass);
++
++    device_class_set_parent_realize(dc, nvmm_arm_gic_realize,
++                                    &ngc->parent_realize);
++    resettable_class_set_parent_phases(rc, NULL, nvmm_arm_gic_reset_hold,
++                                       NULL, &ngc->parent_phases);
++}
++
++static const TypeInfo nvmm_arm_gic_info = {
++    .name = TYPE_NVMM_ARM_GIC,
++    .parent = TYPE_ARM_GIC_COMMON,
++    .instance_size = sizeof(GICState),
++    .class_init = nvmm_arm_gic_class_init,
++    .class_size = sizeof(NVMMARMGICClass),
++};
++
++static void nvmm_arm_gic_register_types(void)
++{
++    type_register_static(&nvmm_arm_gic_info);
++}
++
++type_init(nvmm_arm_gic_register_types)
+--- /dev/null
++++ b/target/arm/nvmm/nvmm-vdev.c
+@@ -0,0 +1,270 @@
++/*
++ * An in-kernel virtio-mmio device of an NVMM guest (dfly/docs/hypervisor.md
++ * §3.7): nvmm.ko emulates a virtio-net on a tap or a virtio-blk on a
++ * regular file in one of the virt board's virtio-mmio slots, so the
++ * guest's I/O never exits to QEMU.  This object only opens the backend
++ * and hands it to the kernel:
++ *
++ *   -object nvmm-vdev,id=n0,dev=net,ifname=tap60,mac=52:54:00:12:34:56,slot=31
++ *   -object nvmm-vdev,id=d0,dev=blk,file=disk.img,readonly=off,serial=abc,slot=30
++ *
++ * The slot's window (0x0a000000 + slot * 0x200) and SPI (48 + slot) are the
++ * board's, as is its device tree node; the kernel answers the window's
++ * accesses before QEMU's empty transport would see them.  Do not give
++ * the same slot to a -device virtio-*-device: those fill the slots from 31
++ * down.  Needs the kernel's GIC (nvmm-arm-gic).
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/error-report.h"
++#include "qom/object.h"
++#include "qom/object_interfaces.h"
++#include "sysemu/sysemu.h"
++#include "hw/boards.h"
++#include "nvmm_arm.h"
++
++#include <nvmm.h>
++
++#define TYPE_NVMM_VDEV "nvmm-vdev"
++
++#define NVMM_VDEV_BASE      0x0a000000ULL   /* virt's VIRT_MMIO */
++#define NVMM_VDEV_SIZE      0x200
++#define NVMM_VDEV_SPI0      (32 + 16)       /* virt's irqmap[VIRT_MMIO] */
++#define NVMM_VDEV_NSLOTS    32
++
++OBJECT_DECLARE_SIMPLE_TYPE(NVMMVdev, NVMM_VDEV)
++
++struct NVMMVdev {
++    Object parent_obj;
++
++    char *type;
++    char *ifname;
++    char *file;
++    char *mac;
++    char *serial;
++    bool readonly;
++    uint32_t slot;
++
++    int fd;
++    struct nvmm_aarch64_conf_vdev conf;
++    Notifier done;
++};
++
++/*
++ * After the board: the kernel's GIC must exist first.  The GIC's
++ * notifier is added during board init, after this object's, and the list
++ * runs newest first.
++ */
++static void nvmm_vdev_machine_done(Notifier *n, void *data)
++{
++    NVMMVdev *s = container_of(n, NVMMVdev, done);
++    const char *what = s->ifname ? s->ifname : s->file;
++
++    if (!nvmm_arm_vgic_configured()) {
++        error_report("nvmm-vdev %s: needs the in-kernel GIC "
++                     "(nvmm-arm-gic)", what);
++        exit(1);
++    }
++    if (nvmm_arm_mach_conf(NVMM_AARCH64_MACH_CONF_VDEV, &s->conf) != 0) {
++        error_report("nvmm-vdev %s in slot %u: %s", what, s->slot,
++                     strerror(errno));
++        exit(1);
++    }
++    /* The kernel holds its own reference. */
++    close(s->fd);
++    s->fd = -1;
++}
++
++static bool nvmm_vdev_parse_mac(const char *str, uint8_t mac[6])
++{
++    unsigned int b[6];
++    char c;
++    int i;
++
++    if (sscanf(str, "%x:%x:%x:%x:%x:%x%c", &b[0], &b[1], &b[2], &b[3],
++               &b[4], &b[5], &c) != 6) {
++        return false;
++    }
++    for (i = 0; i < 6; i++) {
++        if (b[i] > 0xff) {
++            return false;
++        }
++        mac[i] = b[i];
++    }
++    return !(mac[0] & 1);
++}
++
++static void nvmm_vdev_complete(UserCreatable *uc, Error **errp)
++{
++    NVMMVdev *s = NVMM_VDEV(uc);
++    struct nvmm_aarch64_conf_vdev *c = &s->conf;
++    g_autofree char *path = NULL;
++    /* QEMU's default prefix, locally administered. */
++    static const uint8_t defmac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
++
++    if (s->slot >= NVMM_VDEV_NSLOTS) {
++        error_setg(errp, "nvmm-vdev: slot must be 0..%d", NVMM_VDEV_NSLOTS - 1);
++        return;
++    }
++    memset(c, 0, sizeof(*c));
++    c->gpa = NVMM_VDEV_BASE + (uint64_t)s->slot * NVMM_VDEV_SIZE;
++    c->intid = NVMM_VDEV_SPI0 + s->slot;
++
++    if (g_strcmp0(s->type, "net") == 0) {
++        if (!s->ifname || s->file) {
++            error_setg(errp, "nvmm-vdev: dev=net takes ifname=, not file=");
++            return;
++        }
++        c->type = NVMM_AARCH64_VDEV_NET;
++        memcpy(c->mac, defmac, 6);
++        if (s->mac && !nvmm_vdev_parse_mac(s->mac, c->mac)) {
++            error_setg(errp, "nvmm-vdev: bad mac '%s'", s->mac);
++            return;
++        }
++        path = g_strdup_printf("%s%s", s->ifname[0] == '/' ? "" : "/dev/",
++                               s->ifname);
++        s->fd = qemu_open(path, O_RDWR, errp);
++    } else if (g_strcmp0(s->type, "blk") == 0) {
++        if (!s->file || s->ifname) {
++            error_setg(errp, "nvmm-vdev: dev=blk takes file=, not ifname=");
++            return;
++        }
++        c->type = NVMM_AARCH64_VDEV_BLK;
++        if (s->readonly) {
++            c->flags |= NVMM_AARCH64_VDEV_RDONLY;
++        }
++        if (s->serial) {
++            strncpy(c->serial, s->serial, sizeof(c->serial));
++        }
++        s->fd = qemu_open(s->file, s->readonly ? O_RDONLY : O_RDWR, errp);
++    } else {
++        error_setg(errp, "nvmm-vdev: dev must be net or blk");
++        return;
++    }
++    if (s->fd < 0) {
++        return;
++    }
++    c->fd = s->fd;
++    s->done.notify = nvmm_vdev_machine_done;
++    /* Runs at once if the machine is already up (object-add). */
++    qemu_add_machine_init_done_notifier(&s->done);
++}
++
++static bool nvmm_vdev_can_be_deleted(UserCreatable *uc)
++{
++    return false;       /* nvmm.ko has no detach short of the machine */
++}
++
++#define NVMM_VDEV_STR(field)                                            \
++static char *nvmm_vdev_get_##field(Object *obj, Error **errp)           \
++{                                                                       \
++    return g_strdup(NVMM_VDEV(obj)->field);                             \
++}                                                                       \
++static void nvmm_vdev_set_##field(Object *obj, const char *v,           \
++                                  Error **errp)                         \
++{                                                                       \
++    NVMMVdev *s = NVMM_VDEV(obj);                                       \
++    g_free(s->field);                                                   \
++    s->field = g_strdup(v);                                             \
++}
++
++NVMM_VDEV_STR(type)
++NVMM_VDEV_STR(ifname)
++NVMM_VDEV_STR(file)
++NVMM_VDEV_STR(mac)
++NVMM_VDEV_STR(serial)
++
++static bool nvmm_vdev_get_readonly(Object *obj, Error **errp)
++{
++    return NVMM_VDEV(obj)->readonly;
++}
++
++static void nvmm_vdev_set_readonly(Object *obj, bool v, Error **errp)
++{
++    NVMM_VDEV(obj)->readonly = v;
++}
++
++static void nvmm_vdev_get_slot(Object *obj, Visitor *v, const char *name,
++                               void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &NVMM_VDEV(obj)->slot, errp);
++}
++
++static void nvmm_vdev_set_slot(Object *obj, Visitor *v, const char *name,
++                               void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &NVMM_VDEV(obj)->slot, errp);
++}
++
++static void nvmm_vdev_init(Object *obj)
++{
++    NVMMVdev *s = NVMM_VDEV(obj);
++
++    s->fd = -1;
++    s->slot = NVMM_VDEV_NSLOTS;     /* must be given */
++}
++
++static void nvmm_vdev_finalize(Object *obj)
++{
++    NVMMVdev *s = NVMM_VDEV(obj);
++
++    if (s->done.notify) {
++        qemu_remove_machine_init_done_notifier(&s->done);
++    }
++    if (s->fd >= 0) {
++        close(s->fd);
++    }
++    g_free(s->type);
++    g_free(s->ifname);
++    g_free(s->file);
++    g_free(s->mac);
++    g_free(s->serial);
++}
++
++static void nvmm_vdev_class_init(ObjectClass *oc, void *data)
++{
++    UserCreatableClass *ucc = USER_CREATABLE_CLASS(oc);
++
++    ucc->complete = nvmm_vdev_complete;
++    ucc->can_be_deleted = nvmm_vdev_can_be_deleted;
++
++    object_class_property_add_str(oc, "dev", nvmm_vdev_get_type,
++                                  nvmm_vdev_set_type);
++    object_class_property_add_str(oc, "ifname", nvmm_vdev_get_ifname,
++                                  nvmm_vdev_set_ifname);
++    object_class_property_add_str(oc, "file", nvmm_vdev_get_file,
++                                  nvmm_vdev_set_file);
++    object_class_property_add_str(oc, "mac", nvmm_vdev_get_mac,
++                                  nvmm_vdev_set_mac);
++    object_class_property_add_str(oc, "serial", nvmm_vdev_get_serial,
++                                  nvmm_vdev_set_serial);
++    object_class_property_add_bool(oc, "readonly", nvmm_vdev_get_readonly,
++                                   nvmm_vdev_set_readonly);
++    object_class_property_add(oc, "slot", "uint32", nvmm_vdev_get_slot,
++                              nvmm_vdev_set_slot, NULL, NULL);
++}
++
++static const TypeInfo nvmm_vdev_info = {
++    .name = TYPE_NVMM_VDEV,
++    .parent = TYPE_OBJECT,
++    .instance_size = sizeof(NVMMVdev),
++    .instance_init = nvmm_vdev_init,
++    .instance_finalize = nvmm_vdev_finalize,
++    .class_init = nvmm_vdev_class_init,
++    .interfaces = (InterfaceInfo[]) {
++        { TYPE_USER_CREATABLE },
++        { }
++    },
++};
++
++static void nvmm_vdev_register_types(void)
++{
++    type_register_static(&nvmm_vdev_info);
++}
++
++type_init(nvmm_vdev_register_types)

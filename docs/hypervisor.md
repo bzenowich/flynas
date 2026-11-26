@@ -314,6 +314,38 @@ is still far faster than TCG, and needs no in-kernel GIC.
 Measure Stage A first. If the Forgejo install target is met, Stage B can
 wait.
 
+**Stage B as built (2026-11-26, `nvmm_aarch64_vgic.c`).**
+- **Distributor:** emulated in the kernel (GICD MMIO exits are handled in
+  `aarch64_mmio_kernel` and never reach QEMU). SGIs are always enabled
+  and edge-triggered.
+- **List registers:**
+  - Rebuilt at every entry (`vgic_flush`) and read back at exit
+    (`vgic_sync`). Interrupts stay disabled from flush through sync, so a
+    maintenance PPI cannot storm the host.
+  - A per-pCPU shadow of LR/APR/VMCR skips redundant GICH writes.
+  - A level IRQ whose line is still high gets LR_EOI, so a maintenance
+    exit resamples it.
+  - Overflow uses GICH_HCR.UIE.
+- **vtimer:**
+  - PPI 27 is a level line resampled at each entry. The physical PPI 27
+    is masked while it is asserted.
+  - WFI sleeps in the kernel (`vgic_wfi`): a systimer one-shot at CVAL,
+    plus `tsleep` PCATCH. The sleep is capped at 10 ms and ends early
+    when a writer waits on the machine lock (`lockmgr_exclpending`), so a
+    QEMU memory-map change never waits behind a sleeping vCPU.
+- **Kicks:** a `wakeup()` for a vCPU asleep in WFI, an IPI to its CPU when
+  it is in the guest.
+- **GICV mapping:** GICV's 8 KB is mapped into stage 2 as fictitious
+  PAT_UNCACHED pages. `vgic_s2_fixup` remaps them after a fault.
+- **MI change:** `mach_conf_shared` in `nvmm_impl` lets the IRQ op run
+  under the machine *reader* lock. QEMU's device threads then raise lines
+  without serialising against running vCPUs.
+- **QEMU side:** the `nvmm-arm-gic` device (`target/arm/nvmm/nvmm-gic.c`)
+  forwards lines (`MACH_CONF_IRQ`), hands over the GICD/GICC addresses at
+  machine-init-done (`MACH_CONF_VGIC`), and resets (`MACH_CONF_RESET`).
+  `virt.c` picks it when the kernel has the capability. Set
+  `QEMU_NVMM_VGIC=0` to fall back to Stage A.
+
 ### 3.6 Userland
 - **`lib/libnvmm`:**
   - `libnvmm_aarch64.c` (small): `nvmm_vcpu_getstate`/`setstate` for the
@@ -340,6 +372,36 @@ wait.
   - Otherwise: the current TCG argv.
   - `vmhost.lua` reports `accel = nvmm` and `emulated = false`; the UI
     label goes away.
+
+### 3.7 In-kernel virtio-mmio devices (vhost-like, 2026-11-26)
+`nvmm_aarch64_vio.c`; notes in `docs/hypervisor-vio-notes.md`.
+
+- **What it does:**
+  - The kernel emulates virtio-mmio v2 devices in the virt board's
+    virtio-mmio slots (window 0x0a000000 + slot × 0x200, SPI 48 + slot).
+  - Queue notifies and register accesses are handled inside the vCPU's
+    data-abort exit. Interrupts go straight to the vGIC.
+  - Neither the data path nor the doorbells pass through QEMU or its BQL.
+- **net:**
+  - Attaches to an open tap through `tap_kattach()`, a kernel-consumer
+    hook in `if_tap.c`.
+  - TX copies guest frames into mbufs and calls `if_input` in the vCPU
+    thread.
+  - RX runs in the tap's `if_start`, copying into the guest's rx buffers.
+  - Features: MRG_RXBUF; no offloads yet.
+- **blk:**
+  - Backed by a regular file, typically a raw image on hammer2-raid6.
+  - 8 kthreads per disk call `VOP_READ`/`VOP_WRITE` directly on DMAP
+    iovecs of the held guest pages, with no bounce copy.
+  - They use a device-level sequential hint: the workers finish requests
+    out of order, which defeats the file's own `f_nextoff` heuristic.
+  - FLUSH performs fsync(2).
+- **QEMU:**
+  - `-object nvmm-vdev,dev=net,ifname=tapN,mac=..,slot=31`
+  - `-object nvmm-vdev,dev=blk,file=..,serial=..,readonly=..,slot=30`
+  - `nvmm-vdev` is in `qapi/qom.json`, as `-object` requires.
+  - QEMU opens the backend and passes the fd with `MACH_CONF_VDEV`. The
+    kernel keeps its own file reference.
 
 ## 4. Phases and exit tests
 
@@ -960,3 +1022,44 @@ against `GENET_TX_DMA_CONS_INDEX`).
 - Throughput (~60 MB/s) is bound by the same per-packet exits plus
   QEMU's tap path. The tap devq is fixed at ifqmaxlen (50) and drops
   under floods.
+
+### vGIC Stage B + in-kernel virtio (2026-11-26, fork `367a36889b`, `23a7248b6c`)
+Design: §3.5 (Stage B as built) and §3.7. QEMU: `nvmm-arm-gic` and
+`nvmm-vdev` in patch 0020. Test guest: `pi/netvm.sh` with `VNET=1`
+(in-kernel net on tap60) and `VBLK=FILE` or `QBLK=FILE` (in-kernel or
+QEMU virtio-blk); `pi/vbtest.sh vio|qemu` boots it and runs `pi/fio.sh`.
+
+| | Stage A (11-26 a.m.) | Stage B | Stage B + vnet |
+|---|---|---|---|
+| TCP rr p50 (min / p99) | ~500 µs | 313 (200 / 491) | 275 (197 / 376) |
+| ping avg | 180 µs | | 221 µs |
+| TCP send / get MB/s | 61 / 52 | 61 / 78 | 80 / 110 |
+
+The 8 GB raw image is on a 4-disk hammer2-raid6 (da0s1–da3s1, 16 GB
+slices), with its first 4 GB filled with random data:
+
+| fio | in-kernel blk | QEMU virtio-blk-pci |
+|---|---|---|
+| seq write 1M qd16 | 77–79 MB/s | 70.5 MB/s |
+| seq read 1M qd16 | 192–201 MB/s | 250 MB/s |
+| randread 4k qd32×2 | 4170–4346 iops | 3257 iops |
+| randwrite 4k qd32×2 | ~850 iops | 813 iops |
+| randread 4k qd1 | 660–692 µs | 806 µs |
+| 8k write + fsync qd1 | 296 iops, 535 µs | 262 iops, 687 µs |
+
+- Random writes are bound by hammer2: an exclusive vnode lock per write,
+  plus COW on four USB SSDs.
+- A first run on a sparse image looked 2–3× faster, because reads of
+  holes are nearly free. Benchmark only on filled images.
+- **ENOSPC at 59% df:** hammer2-raid6 does not reclaim on its own.
+  - Random overwrites of the image left ~14 GB unreclaimed in ~10 min of
+    fio. Then QEMU paused on `io-error`, and the in-kernel device
+    counted `blk_err`.
+  - Two `hammer2 bulkfree` passes (stage, then free) brought used space
+    from 18.4 GB down to 4.9 GB.
+  - Automatic reclaim is the next item.
+- **FreeBSD `timeout(1)` reaps all descendants**, so `timeout sh netvm.sh up`
+  kills the backgrounded QEMU when it returns.
+- **Seen once:** QEMU's VDEV op got ENODEV from `tap_kattach()`, and it did
+  not recur. `vnet_create` now logs the fp/vnode/dev-ops state when the
+  attach fails.

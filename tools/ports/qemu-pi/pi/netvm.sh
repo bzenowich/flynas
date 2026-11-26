@@ -17,6 +17,14 @@ up)
 	qemu-img create -q -f qcow2 -b $BASE -F qcow2 $G/disk.qcow2 4G
 	cp /usr/local/share/qemu/edk2-arm-vars.fd $G/vars.fd
 	Q=qemu-system-aarch64; [ $A = tcg ] && Q=qemu-system-aarch64.tcg
+	# VNET=1: eth1 is the kernel's virtio-net (nvmm-vdev) instead of QEMU's.
+	# VBLK=FILE: a raw disk on the kernel's virtio-blk (the guest's vdb or
+	# vdc), serial "vblk0".
+	N1="-netdev tap,id=n1,ifname=tap60,script=no,downscript=no -device virtio-net-pci,netdev=n1,mac=52:54:00:77:00:60,rx_queue_size=1024"
+	[ -n "$VNET" ] && N1="-object nvmm-vdev,id=vn1,dev=net,ifname=tap60,mac=52:54:00:77:00:60,slot=31"
+	[ -n "$VBLK" ] && N1="$N1 -object nvmm-vdev,id=vb0,dev=blk,file=$VBLK,serial=vblk0,slot=30"
+	# QBLK=FILE: the same disk on QEMU's virtio-blk-pci, for comparison.
+	[ -n "$QBLK" ] && N1="$N1 -drive if=none,id=qb0,format=raw,file=$QBLK,cache=writeback,aio=threads -device virtio-blk-pci,drive=qb0,serial=vblk0"
 	CPU=cortex-a72; [ $A = tcg ] && CPU=max
 	$Q -M virt,gic-version=2 -accel $A -cpu $CPU -smp 4 -m 2048 \
 	  -nographic -vga none -monitor none -serial file:$G/serial.log \
@@ -25,7 +33,7 @@ up)
 	  -drive if=virtio,format=qcow2,file=$G/disk.qcow2,cache=writeback \
 	  -drive if=virtio,format=raw,media=cdrom,readonly=on,file=$W/img/seed.iso \
 	  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2241-:22 -device virtio-net-pci,netdev=n0 \
-	  -netdev tap,id=n1,ifname=tap60,script=no,downscript=no -device virtio-net-pci,netdev=n1,mac=52:54:00:77:00:60,rx_queue_size=1024 \
+	  $N1 \
 	  $QARGS < /dev/null >> $G/qemu.out 2>&1 &
 	echo $! > $G/pid
 	i=0; until gssh true 2>/dev/null; do sleep 3; i=$((i+3)); [ $i -gt 900 ] && { echo "no ssh"; exit 1; }; done
