@@ -1644,10 +1644,15 @@ static int do_vmstart(char *argv[])
     have_seed = (stat(seedpath, &st) == 0 && S_ISREG(st.st_mode));
     snprintf(netbuf, sizeof(netbuf),
         "tap,id=net0,ifname=%s,script=no,downscript=no", tap);
+    /* rx_queue_size: the default 256 descriptors overflow under bursts
+     * (a guest woken late drops them); 1024 tripled what a Pi 4 guest
+     * took of a 1400 B flood (docs/hypervisor.md). */
     if (strcmp(mac, "-") == 0)
-        snprintf(devbuf, sizeof(devbuf), "virtio-net-pci,netdev=net0");
+        snprintf(devbuf, sizeof(devbuf),
+            "virtio-net-pci,netdev=net0,rx_queue_size=1024");
     else
-        snprintf(devbuf, sizeof(devbuf), "virtio-net-pci,netdev=net0,mac=%s", mac);
+        snprintf(devbuf, sizeof(devbuf),
+            "virtio-net-pci,netdev=net0,rx_queue_size=1024,mac=%s", mac);
     snprintf(qmpbuf, sizeof(qmpbuf), "unix:%s,server,nowait", sock);
     /* Serial is a socket chardev (unchanged socket path — the WebSocket
      * console in vms.lua still connects to <serial>) that ALSO tees the

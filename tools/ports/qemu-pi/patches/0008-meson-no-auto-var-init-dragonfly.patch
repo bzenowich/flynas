@@ -1,0 +1,20 @@
+DragonFly (FlyNAS): build without -ftrivial-auto-var-init=zero.  The
+virtio fast paths keep VIRTQUEUE_MAX_SIZE arrays on the stack, and zeroing
+them was ~70 KB of memset per packet, 44% of the main loop on a Pi 4.
+
+--- a/meson.build
++++ b/meson.build
+@@ -664,6 +664,13 @@
+     # data to drive exploits
+     '-ftrivial-auto-var-init=zero',
+ ]
++# DragonFly (FlyNAS): not this one.  The device fast paths keep
++# VIRTQUEUE_MAX_SIZE arrays on the stack (virtqueue_split_pop,
++# virtio_net_flush_tx, virtio_net_receive_rcu: 16-32 KB each), and zeroing
++# them cost ~70 KB of memset per packet, 44% of the main loop on a Pi 4.
++if host_os == 'dragonfly'
++  hardening_flags = []
++endif
+ 
+ # Zero out registers used during a function call
+ # upon its return. This makes it harder to assemble

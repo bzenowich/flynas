@@ -25,7 +25,7 @@ up)
 	  -drive if=virtio,format=qcow2,file=$G/disk.qcow2,cache=writeback \
 	  -drive if=virtio,format=raw,media=cdrom,readonly=on,file=$W/img/seed.iso \
 	  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2241-:22 -device virtio-net-pci,netdev=n0 \
-	  -netdev tap,id=n1,ifname=tap60,script=no,downscript=no -device virtio-net-pci,netdev=n1,mac=52:54:00:77:00:60 \
+	  -netdev tap,id=n1,ifname=tap60,script=no,downscript=no -device virtio-net-pci,netdev=n1,mac=52:54:00:77:00:60,rx_queue_size=1024 \
 	  $QARGS < /dev/null >> $G/qemu.out 2>&1 &
 	echo $! > $G/pid
 	i=0; until gssh true 2>/dev/null; do sleep 3; i=$((i+3)); [ $i -gt 900 ] && { echo "no ssh"; exit 1; }; done

@@ -1,0 +1,60 @@
+DragonFly (FlyNAS): virtio notifies under NVMM are handled in the vCPU
+thread.  NVMM has no kernel ioeventfd, so with ioeventfd on the memory core
+emulates one: the vCPU writes an eventfd and the main loop runs the notify,
+~40 us later on a Pi 4.  virtio-pci turns ioeventfd off under NVMM, and
+virtio-net then flushes the first TX burst inline, holding the BQL the MMIO
+dispatch took, instead of scheduling the bottom half.
+
+--- a/hw/virtio/virtio-pci.c
++++ b/hw/virtio/virtio-pci.c
+@@ -39,6 +39,7 @@
+ #include "hw/virtio/virtio-bus.h"
+ #include "qapi/visitor.h"
+ #include "sysemu/replay.h"
++#include "qemu/accel.h"
+ #include "trace.h"
+ 
+ #define VIRTIO_PCI_REGION_SIZE(dev)     VIRTIO_PCI_CONFIG_OFF(msix_present(dev))
+@@ -2142,6 +2143,15 @@
+         proxy->flags &= ~VIRTIO_PCI_FLAG_USE_IOEVENTFD;
+     }
+ 
++    /*
++     * DragonFly (FlyNAS): NVMM has no kernel ioeventfd, so the memory core
++     * would emulate one: the vCPU writes an eventfd and the main loop runs
++     * the notify, ~40 us later on a Pi 4.  Handle it in the vCPU thread.
++     */
++    if (!strcmp(current_accel_name(), "NVMM")) {
++        proxy->flags &= ~VIRTIO_PCI_FLAG_USE_IOEVENTFD;
++    }
++
+     /*
+      * virtio pci bar layout used by default.
+      * subclasses can re-arrange things if needed.
+--- a/hw/net/virtio-net.c
++++ b/hw/net/virtio-net.c
+@@ -2850,6 +2850,7 @@
+     }
+ }
+ 
++static void virtio_net_tx_bh(void *opaque);
+ static void virtio_net_handle_tx_bh(VirtIODevice *vdev, VirtQueue *vq)
+ {
+     VirtIONet *n = VIRTIO_NET(vdev);
+@@ -2873,6 +2874,16 @@
+         return;
+     }
+     virtio_queue_set_notification(vq, 0);
++    if (current_cpu && !replay_mode) {
++        /*
++         * DragonFly (FlyNAS): a vCPU's notify (no ioeventfd under NVMM)
++         * holds the BQL already; flush the first burst here instead of
++         * waking the main loop for it, ~40 us per packet on a Pi 4.  A
++         * full burst still continues in the bottom half.
++         */
++        virtio_net_tx_bh(q);
++        return;
++    }
+     replay_bh_schedule_event(q->tx_bh);
+ }
+ 

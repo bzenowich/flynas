@@ -145,7 +145,7 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +#endif
 --- /dev/null
 +++ b/target/arm/nvmm/nvmm.c
-@@ -0,0 +1,1037 @@
+@@ -0,0 +1,1102 @@
 +/*
 + * NVMM accelerator for aarch64 (DragonFly's arm64 NVMM backend).
 + *
@@ -194,6 +194,8 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +    bool was_halted;        /* last exec returned EXCP_HLT (CPU off) */
 +    bool irq, fiq;          /* lines as last given to the kernel */
 +    bool vtimer_masked;     /* as of the last exit */
++    int vtimer_level;       /* of GTIMER_VIRT as last set, -1: unknown */
++    bool in_run;            /* around the run ioctl: kicks must stop it */
 +    /* EL1 registers QEMU models as constants. */
 +    uint64_t afsr0, afsr1, amair;
 +};
@@ -612,15 +614,26 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +    return 0;
 +}
 +
++/* A pause, run_on_cpu work or cpu_exit(): leave nvmm_vcpu_exec. */
++static bool nvmm_must_leave(CPUState *cpu)
++{
++    return qatomic_read(&cpu->exit_request) || qatomic_read(&cpu->stop) ||
++           !cpu_work_list_empty(cpu);
++}
++
 +/*
-+ * Sleep up to ns for the guest's timer.  Not qemu_cond_timedwait(): a
-+ * condvar timeout is rounded up to the host's tick (hz 100 on the Pi), so
-+ * a guest's 1 ms timer slept 10-20 ms.  ppoll() timeouts are exact.  Every
-+ * kick sets exit_request and then sends SIG_IPI (nvmm_kick_vcpu_thread),
-+ * and thread_kicked is cleared before this exec started; so with SIG_IPI
-+ * blocked, a kick either shows in exit_request now or stays pending and
-+ * ends the ppoll at once.  Interrupts are raised under the BQL, held here
-+ * until the check.
++ * Sleep until a kick, or for up to ns if ns != 0, without the BQL: a vCPU
++ * woken by an interrupt must not then wait for the BQL that whoever raised
++ * the line still holds.  Every kick posts its reason (an interrupt line,
++ * stop, work), then nvmm_kick_vcpu_thread() has a barrier and sends
++ * SIG_IPI unless thread_kicked is set.  thread_kicked is cleared here,
++ * with a barrier, before the check: a kick taken since the loop cleared
++ * it, whose reason is gone again (a line raised and lowered), must not
++ * leave the next kick unsignalled.  So with SIG_IPI blocked a kick either
++ * shows in the check or stays pending and ends the ppoll at once.
++ * Not qemu_cond_timedwait(): a condvar timeout is rounded up to the host's
++ * tick (hz 100 on the Pi), so a guest's 1 ms timer slept 10-20 ms; ppoll()
++ * timeouts are exact.
 + */
 +static void nvmm_wfi_sleep(CPUState *cpu, uint64_t ns)
 +{
@@ -632,27 +645,22 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +    sigaddset(&ipi, SIG_IPI);
 +    pthread_sigmask(SIG_BLOCK, &ipi, &waitmask);
 +    sigdelset(&waitmask, SIG_IPI);
-+    if (!qatomic_read(&cpu->exit_request) &&
-+        !(cpu->interrupt_request & (CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ))) {
-+        bql_unlock();
-+        ppoll(NULL, 0, &ts, &waitmask);
-+        bql_lock();
++    qatomic_set_mb(&cpu->thread_kicked, false);
++    if (!nvmm_must_leave(cpu) &&
++        !(qatomic_read(&cpu->interrupt_request) &
++          (CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ))) {
++        ppoll(NULL, 0, ns ? &ts : NULL, &waitmask);
 +    }
 +    pthread_sigmask(SIG_SETMASK, &waitmask, NULL);
 +}
 +
-+/*
-+ * WFI: sleep until an interrupt, a kick, or the guest's timer.  The BQL
-+ * is held, so an interrupt raised under it cannot slip in between the
-+ * check and the wait.
-+ */
++/* WFI: sleep until an interrupt, a kick, or the guest's timer. */
 +static void nvmm_wfi(CPUState *cpu, struct nvmm_vcpu_exit *exit)
 +{
-+    struct nvmm_vcpu *vcpu = &cpu->accel->vcpu;
 +    uint64_t ctl = exit->exitstate.cntv_ctl, cval, now, ns;
 +
-+    if ((cpu->interrupt_request & (CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ)) ||
-+        qatomic_read(&cpu->exit_request)) {
++    if ((qatomic_read(&cpu->interrupt_request) &
++         (CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ)) || nvmm_must_leave(cpu)) {
 +        return;
 +    }
 +    if ((ctl & 3) != 1 || (ctl & 4)) {
@@ -662,14 +670,10 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +         * that has not fired yet is waited for like any other: the
 +         * kernel turns it into a VTIMER exit on the next entry.
 +         */
-+        qemu_cond_wait_bql(cpu->halt_cond);
++        nvmm_wfi_sleep(cpu, 0);
 +        return;
 +    }
-+    nvmm_flush(cpu);
-+    if (nvmm_vcpu_getstate(&nvmm_mach, vcpu, NVMM_AARCH64_STATE_TIMER) == -1) {
-+        return;
-+    }
-+    cval = vcpu->state->timer.cval;
++    cval = exit->exitstate.cntv_cval;
 +    now = exit->exitstate.cntvct;
 +    if (cval <= now) {
 +        return;
@@ -706,22 +710,50 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 + * level is the timer condition as of the exit.  A handler that falls
 + * behind leaves CVAL in the past and the line stays up.
 + */
++static void nvmm_set_vtimer(CPUState *cpu, int level)
++{
++    AccelCPUState *qcpu = cpu->accel;
++
++    if (level == qcpu->vtimer_level) {
++        return;             /* the common case: no BQL */
++    }
++    bql_lock();
++    qemu_set_irq(ARM_CPU(cpu)->gt_timer_outputs[GTIMER_VIRT], level);
++    bql_unlock();
++    qcpu->vtimer_level = level;
++}
++
 +static void nvmm_sync_vtimer(CPUState *cpu, struct nvmm_vcpu_exit *exit)
 +{
-+    ARMCPU *arm_cpu = ARM_CPU(cpu);
 +    AccelCPUState *qcpu = cpu->accel;
 +    uint64_t ctl = exit->exitstate.cntv_ctl;
 +
 +    if (exit->reason == NVMM_VCPU_EXIT_VTIMER) {
-+        qemu_set_irq(arm_cpu->gt_timer_outputs[GTIMER_VIRT], 1);
++        nvmm_set_vtimer(cpu, 1);
 +    } else if (exit->exitstate.vtimer_masked || qcpu->vtimer_masked) {
-+        qemu_set_irq(arm_cpu->gt_timer_outputs[GTIMER_VIRT],
-+                     exit->exitstate.vtimer_masked && (ctl & 7) == 5);
++        nvmm_set_vtimer(cpu, exit->exitstate.vtimer_masked &&
++                        (ctl & 7) == 5);
 +    }
 +    qcpu->vtimer_masked = exit->exitstate.vtimer_masked;
 +}
 +
-+/* Returns EXCP_* to leave the loop with, or 0 to run again. */
++/* An exit handler that needs the BQL (PSCI, the GIC, reset). */
++static int nvmm_handle_call_bql(CPUState *cpu, bool smc)
++{
++    int ret;
++
++    bql_lock();
++    ret = nvmm_handle_call(cpu, smc);
++    bql_unlock();
++    return ret;
++}
++
++/*
++ * Returns EXCP_* to leave the loop with, or 0 to run again.  Called
++ * without the BQL: MMIO dispatch takes it for the devices that need it
++ * (prepare_mmio_access()), RAM and system registers do not, and the rest
++ * take it here.
++ */
 +static int nvmm_handle_exit(CPUState *cpu, struct nvmm_vcpu_exit *exit)
 +{
 +    switch (exit->reason) {
@@ -733,14 +765,16 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +    case NVMM_VCPU_EXIT_SYSREG:
 +        return nvmm_handle_sysreg(cpu, exit);
 +    case NVMM_VCPU_EXIT_HVC:
-+        return nvmm_handle_call(cpu, false);
++        return nvmm_handle_call_bql(cpu, false);
 +    case NVMM_VCPU_EXIT_SMC:
-+        return nvmm_handle_call(cpu, true);
++        return nvmm_handle_call_bql(cpu, true);
 +    case NVMM_VCPU_EXIT_HALTED:
 +        nvmm_wfi(cpu, exit);
 +        return 0;
 +    case NVMM_VCPU_EXIT_SHUTDOWN:
++        bql_lock();
 +        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++        bql_unlock();
 +        return EXCP_INTERRUPT;
 +    default:
 +        error_report("NVMM: unexpected exit 0x%" PRIx64 " at pc 0x%" PRIx64
@@ -771,6 +805,15 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +    pthread_sigmask(SIG_SETMASK, &set, NULL);
 +}
 +
++/*
++ * The run loop holds no BQL, as KVM's does: a vCPU that waits for it
++ * after every exit stalls behind the main loop's device work (a tap read
++ * under the BQL), and the main loop behind every vCPU.  The interrupt
++ * lines are read unlocked: a raise from another thread kicks
++ * (cpu_interrupt), the kick's nvmm_vcpu_stop() ends the run or the next
++ * entry, and the loop hands the new lines over without leaving.  A lowered
++ * line costs at most a spurious IAR.
++ */
 +static int nvmm_vcpu_exec(CPUState *cpu)
 +{
 +    AccelCPUState *qcpu = cpu->accel;
@@ -789,20 +832,30 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +        qcpu->dirty = true;
 +    }
 +
++    bql_unlock();
 +    cpu_exec_start(cpu);
 +    while (ret == 0) {
-+        if (qatomic_read(&cpu->exit_request)) {
++        /*
++         * As qemu_wait_io_event_common() would: a kick from here on
++         * signals again (cpus_kick_thread() skips a kicked thread).
++         */
++        qatomic_set_mb(&cpu->thread_kicked, false);
++        /*
++         * A kick that sees in_run clear only signals (a WFI sleep ends);
++         * its reason shows in the checks below.  One that sees it set
++         * also stops the run.  A stop left over from a kick taken outside
++         * the ioctl would cost a wasted entry: two per ping.
++         */
++        qatomic_set_mb(&qcpu->in_run, true);
++        if (nvmm_must_leave(cpu)) {
++            qatomic_set(&qcpu->in_run, false);
 +            ret = EXCP_INTERRUPT;
 +            break;
 +        }
 +        nvmm_flush(cpu);
 +        nvmm_sync_lines(cpu);
-+
-+        bql_unlock();
-+        /* exit_request is read again by the kernel's signal check. */
-+        smp_rmb();
 +        r = nvmm_vcpu_run(&nvmm_mach, vcpu);
-+        bql_lock();
++        qatomic_set(&qcpu->in_run, false);
 +        if (r == -1) {
 +            if (errno == EINTR) {
 +                continue;
@@ -818,6 +871,7 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +        }
 +    }
 +    cpu_exec_end(cpu);
++    bql_lock();
 +    qatomic_set(&cpu->exit_request, false);
 +
 +    if (ret < 0) {
@@ -870,6 +924,7 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +
 +    ARM_CPU(cpu)->gt_cntfrq_hz = nvmm_cap.arch.cntfrq;
 +    qcpu->dirty = true;
++    qcpu->vtimer_level = -1;
 +    cpu->accel = qcpu;
 +    return 0;
 +}
@@ -895,6 +950,7 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +{
 +    nvmm_set_registers(cpu);
 +    cpu->accel->dirty = false;
++    cpu->accel->vtimer_level = -1;  /* the GIC's line was reset */
 +}
 +
 +static void do_nvmm_cpu_synchronize_pre_loadvm(CPUState *cpu,
@@ -979,8 +1035,17 @@ dfly/docs/hypervisor.md §3.6 and §7 (P4).
 +
 +static void nvmm_kick_vcpu_thread(CPUState *cpu)
 +{
-+    /* Leave nvmm_vcpu_exec (pause, run_on_cpu work, new interrupts). */
-+    qatomic_set(&cpu->exit_request, 1);
++    /*
++     * End the run ioctl.  Not exit_request: a new interrupt line is
++     * picked up in the loop (nvmm_sync_lines), and leaving it would wait
++     * for the BQL that whoever raised the line still holds.  A pause or
++     * run_on_cpu work does leave: nvmm_must_leave().
++     */
++    smp_mb();       /* the reason before in_run and thread_kicked */
++    if (cpu->accel && qatomic_read(&cpu->accel->in_run)) {
++        /* A signal taken just before the run ioctl is lost: this is not. */
++        nvmm_vcpu_stop(&nvmm_mach, &cpu->accel->vcpu);
++    }
 +    cpus_kick_thread(cpu);      /* SIG_IPI: the run ioctl returns */
 +}
 +

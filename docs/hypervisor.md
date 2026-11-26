@@ -879,3 +879,84 @@ Candidates, roughly in order:
 Also seen, not chased: kevent without KEVENT_TIMEOUT_PRECISE, and
 `pthread_cond_timedwait` (umtx), round a 1 ms timeout up to 20 ms (two
 ticks at hz=100).
+
+### Network latency and throughput (2026-11-26, fork `5ee4953031`..`66f285a318`)
+
+Same test bed, with the guest NIC at `rx_queue_size=1024`. Both the
+latency probes and the exit counts used here are gone from the committed
+code. The first were timestamps in QEMU's tap, GIC, virtio-net and nvmm
+paths; the second were per-ping exit deltas from `debug.nvmm_exits`.
+
+**Where a ping spent its time in QEMU (tap read → reply write), before:**
+~200–230 µs.
+
+| Segment | µs | Cause |
+|---|---|---|
+| tap read → vCPU IRQ raised | 18 | |
+| kick → vCPU running | 71 | a vCPU woken from WFI waited for the BQL that the main loop (the tap reader) still held |
+| run → guest reads IAR | 16 | |
+| guest IAR → TX notify | ~85–130 | ~7 MMIO exits (GIC IAR/EOI, virtio) |
+| TX notify → bottom half | 43 | emulated ioeventfd: the vCPU wrote an eventfd and the main loop ran the notify |
+
+**Changes:**
+- **QEMU run loop without the BQL**, as KVM's is. WFI sleeps without it
+  too. MMIO dispatch takes the BQL only for devices that need it
+  (`prepare_mmio_access`); HVC/SMC and reset take it explicitly. A kick no
+  longer sets `exit_request`: it posts its reason, then calls
+  `nvmm_vcpu_stop()` (only if the vCPU is inside the run ioctl) and sends
+  SIG_IPI. Kick → run fell from 71 to 11 µs.
+  - `comm->stop` (fork) closes the window where a signal lands just
+    before the run ioctl.
+  - `in_run` keeps a kick taken outside the ioctl from leaving a stale
+    stop, which cost two extra entries per ping.
+  - WFI clears `thread_kicked` before its check, so a kick whose reason
+    has already gone can't swallow the next kick's signal.
+- **Exit state** (fork): the exit carries `CNTV_CVAL`, so WFI needs no
+  GETSTATE. MEMORY/HVC/SMC/SYSREG exits arrive with the GPRs already in
+  the comm page.
+- **virtio notify in the vCPU thread** (patch 0021): virtio-pci turns
+  ioeventfd off under NVMM, and virtio-net flushes the first TX burst
+  inline. Notify → TX went from 43 µs to 1 µs.
+- **tapwrite** (fork): one `m_uiomove()` cluster per frame instead of a
+  chain of 256-byte mbufs. get rose ~39 → ~52 MB/s.
+- **GENET** (fork):
+  - **RX moderation, adaptive.** Above `dev.genet.0.rx_coal_pps` (20k),
+    checked every 100 ms, it interrupts after 16 frames or 50 µs. Below
+    that it interrupts per packet, so a lone packet isn't delayed.
+  - **TX completions** are reaped in start, in the RX interrupt and in
+    the tick. The TX interrupt is unmasked only while the ring is full.
+  - Interrupts/s: 64 B flood 40k (the livelock limiter's cap) → 16k;
+    TCP send 40k → 9.5k; TCP get ~30k → ~5k.
+- **0008:** QEMU built without `-ftrivial-auto-var-init=zero`. That flag
+  memset ~70 KB of virtqueue arrays on the stack per packet.
+
+| | native | before (11-25) | now |
+|---|---|---|---|
+| ping min / avg | | — / 272–314 µs | 129 / 180 µs |
+| TCP rr p50 (min) | 179 µs (96) | 628 µs (522) | ~500 µs (270) |
+| TCP rr trans/s | 5523 | 1510 | 1940–2007 |
+| TCP send / get MB/s | 96 / — | 27.7 / 19.1 | ~61 / 48–57 |
+| UDP 1400 B into the guest (pps) | | 7.8k | 21.8k (rx queue 1024) |
+
+The UDP receiver is a Python loop in the guest and is now the limit there,
+so the flood numbers no longer measure the VMM.
+
+**A wedge under the 64 B flood, seen once (kernel #4, before GENET
+moderation).** CPU1 sat at the 40k interrupt/s livelock cap. Then
+`genet0: watchdog timeout -- resetting` repeated every 5 s. TX never
+completed after the reset, the console login could not start a shell,
+and DDB was the only way in. It did not recur in three later full runs.
+With moderation, 30 s at 179k pps left ssh responsive with no console
+messages. Why TX stayed dead after `genet_init()` is not known. If it
+comes back, start in DDB with the TX ring indices (`tx_prod`/`tx_cons`
+against `GENET_TX_DMA_CONS_INDEX`).
+
+**What is left** (rr is still ~2.8× native, per ping):
+- ~7 MMIO exits for GIC IAR/EOI and virtio, ~8 userland round trips
+  and ~2 WFI exits. Each MMIO exit is a full trip out to QEMU.
+- The structural fix is §3.5 Stage B: the guest's GICC on hardware GICV,
+  which removes IAR/EOI exits. After that comes an in-kernel notify
+  (ioeventfd-like) that wakes a QEMU I/O thread without a userland exit.
+- Throughput (~60 MB/s) is bound by the same per-packet exits plus
+  QEMU's tap path. The tap devq is fixed at ifqmaxlen (50) and drops
+  under floods.
