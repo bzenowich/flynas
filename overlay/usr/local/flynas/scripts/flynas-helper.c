@@ -1634,8 +1634,12 @@ static int do_vmstart(char *argv[])
         run(IFCONFIG_CMD, addm);
     }
 
+    /* discard=unmap: a guest fstrim frees qcow2 clusters for reuse, so
+     * the image stops growing with deleted data (the app recipes run
+     * fstrim weekly).  On a raw image QEMU cannot punch holes on
+     * DragonFly and drops the request, which is harmless. */
     snprintf(drivebuf, sizeof(drivebuf),
-        "file=%s,format=%s,if=virtio", image,
+        "file=%s,format=%s,if=virtio,discard=unmap", image,
         is_qcow2(image) ? "qcow2" : "raw");
 
     /* Auto-attach a NoCloud seed if one was built for this VM (cloud-init

@@ -15,6 +15,27 @@ write_files:
       CON=/dev/ttyS0; [ -c /dev/ttyAMA0 ] && CON=/dev/ttyAMA0
       log() { echo "===FLYNAS-APP: $*" > $CON; }
 
+      # Guest storage (dfly/docs/hypervisor.md, "Guest filesystems"). The
+      # disk is a qcow2 image on hammer2-raid6, which checksums, mirrors and
+      # snapshots it, but keep ext4's journal: it makes the guest's own
+      # multi-block updates atomic, which hammer2 below cannot. What helps:
+      # noatime (an atime update is a copy-on-write underneath) and a weekly
+      # fstrim (virtio discard -> qcow2 frees the clusters for reuse).
+      # Never mount with nobarrier and never turn off a database's fsync:
+      # the guest's flushes are what make it crash-safe on hammer2.
+      log "guest storage: noatime, weekly fstrim"
+      awk '$2 == "/" && $4 !~ /noatime/ { $4 = $4 ",noatime" } { print }' \
+        /etc/fstab > /etc/fstab.new && mv /etc/fstab.new /etc/fstab
+      mount -o remount,noatime / || log "remount noatime failed"
+      if command -v fstrim >/dev/null 2>&1; then
+        printf '#!/bin/sh\nfstrim / >/dev/null 2>&1 || true\n' > /etc/periodic/weekly/fstrim
+        chmod 755 /etc/periodic/weekly/fstrim
+        rc-update add crond default >/dev/null 2>&1 || true
+        rc-service crond start >/dev/null 2>&1 || true
+        fstrim / 2>/dev/null && log "fstrim: discard works" ||
+          log "fstrim: the disk does not take discard (old helper?)"
+      fi
+
       log "installing docker"
       # iptables is required for Docker's -p port publishing (DNAT); minimal
       # Alpine doesn't pull it in, so the published port is silently

@@ -1100,3 +1100,33 @@ sample, `blk_err` 0, fio 730 iops throughout.
 - The timed wait of the upstream bulkfree thread never returned:
   `hammer2_thr_wait_any()` tested `ETIMEDOUT`, but `tsleep()` returns
   `EWOULDBLOCK`.
+
+### Guest filesystems (2026-11-26)
+A guest's disk is a file on hammer2-raid6: a qcow2 overlay of the Alpine
+cloud image for app VMs, raw for plain VMs. hammer2 checksums it, keeps
+RAID6 parity and snapshots it, but that does not make the guest's
+journal redundant. Each layer covers a different failure:
+
+- **hammer2** returns exactly the bytes it was given, through bit rot, a
+  dead disk or a host power cut.
+- **the guest journal** (ext4 by default, `data=ordered`) makes the
+  guest's own multi-block updates atomic. To hammer2 those are unrelated
+  sector writes, so a guest killed between two of them leaves a
+  half-done update that ext2 could only `fsck` (minutes, `lost+found`).
+  A hammer2 snapshot of a VM is crash-consistent: with a journal it
+  mounts clean, without one every snapshot or restore needs `fsck`.
+
+So guests keep ext4 (or XFS), and the app recipes
+(`lua/recipes/*.yaml`) apply what does help:
+
+- `noatime` on `/` (fstab and a remount): an atime update is a
+  copy-on-write on the host.
+- a weekly `fstrim` (`/etc/periodic/weekly/fstrim`, crond enabled):
+  with `discard=unmap` on the helper's `-drive` (flynas-helper vmstart)
+  qcow2 frees the clusters and reuses them, so the image does not grow
+  with deleted data. QEMU cannot punch holes in a raw file on DragonFly
+  (no `FALLOC_FL_PUNCH_HOLE`); the block layer drops the ENOTSUP, so the
+  option is harmless there. The in-kernel vblk does not take discard yet.
+- never `nobarrier`, never a database's fsync off, and keep InnoDB's
+  doublewrite and Postgres's `full_page_writes`: a 16 KB or 8 KB page is
+  several 4 KB guest sectors and hammer2 cannot stop a crash tearing it.
