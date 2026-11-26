@@ -1,0 +1,26 @@
+### native send (host -> Pi nc sink)
+cpu busy 25% (sys 16% intr 8%)
+genet0 irq/s 33248
+udp rcvd/s 0, dropped (sockbuf full)/s 0
+send 96.2 MB/s (921 MB in 10.0 s)
+### native get (Pi -> host)
+get 0.0 MB/s (0 MB in 0.0 s)
+cpu busy 0% (sys 0% intr 0%)
+genet0 irq/s 2
+udp rcvd/s 0, dropped (sockbuf full)/s 0
+### native rr (inetd echo)
+rr 5523 trans/s; latency us: min 96 p50 179 p99 250 max 3139
+cpu busy 5% (sys 4% intr 1%)
+genet0 irq/s 16544
+udp rcvd/s 0, dropped (sockbuf full)/s 0
+Illegal variable name.
+### native udp 64 B
+udp sent 1928446 pkts of 64 B in 10.0 s = 192821 pps
+cpu busy 45% (sys 26% intr 16%)
+genet0 irq/s 30528
+udp rcvd/s 192066, dropped (sockbuf full)/s 99190
+### native udp 1400 B
+udp sent 846079 pkts of 1400 B in 10.0 s = 84585 pps
+cpu busy 34% (sys 23% intr 9%)
+genet0 irq/s 44485
+udp rcvd/s 84514, dropped (sockbuf full)/s 1155

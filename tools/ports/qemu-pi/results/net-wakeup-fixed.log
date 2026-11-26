@@ -1,0 +1,33 @@
+# kernel: DragonFly arm64.base.107.gd1363-DEVELOPMENT #3: Wed Nov 25 21:37:13 EST 2026
+## native wakepong sig (pthread_kill + ppoll(NULL,0,T)), by T
+T=20000 us
+sig  pin 0 spin 0: 8.7 us per wake (300 round trips in 5 ms); sleeps >1ms 0/0, timeouts 0/0
+T=9000 us
+sig  pin 0 spin 0: 8.6 us per wake (300 round trips in 5 ms); sleeps >1ms 0/0, timeouts 0/0
+T=5000 us
+sig  pin 0 spin 0: 3.9 us per wake (300 round trips in 2 ms); sleeps >1ms 0/0, timeouts 0/0
+T=1000 us
+sig  pin 0 spin 0: 8.6 us per wake (300 round trips in 5 ms); sleeps >1ms 0/0, timeouts 0/0
+T=500 us
+sig  pin 0 spin 0: 8.5 us per wake (300 round trips in 5 ms); sleeps >1ms 0/0, timeouts 0/0
+## native sleeplat
+timeout 1000 us
+nanosleep                avg 1.008 ms  max 1.429 ms
+ppoll(0 fds)             avg 1.006 ms  max 1.007 ms
+ppoll(pipe+sock)         avg 1.007 ms  max 1.089 ms
+ppoll(pipe+sock,mask)    avg 1.007 ms  max 1.020 ms
+poll(0 fds)              avg 1.013 ms  max 1.528 ms
+kevent                   avg 19.970 ms  max 20.101 ms
+select                   avg 1.006 ms  max 1.007 ms
+pthread_cond_timedwait   avg 19.995 ms  max 20.107 ms
+## guest pipepong (NVMM, 4 vCPU)
+cpu0<->cpu0 round trip us: p50 26 p90 31 p99 106
+cpu0<->cpu1 round trip us: p50 155 p90 259 p99 473
+cpu1<->cpu2 round trip us: p50 158 p90 255 p99 314
+## netbench-guest.sh from the Linux host (T=10), same kernel
+send 27.7 MB/s (269 MB in 10.2 s)
+get 19.1 MB/s (182 MB in 10.0 s)
+rr 1510 trans/s; latency us: min 522 p50 628 p99 997 max 12842
+  (rr: 20.7k MMIO data aborts/s = ~14 per transaction, 7.3k WFI exits/s)
+udp sent 1741056 pkts of 64 B in 10.0 s = 174083 pps -> guest got 3961 pps
+udp sent 842240 pkts of 1400 B in 10.0 s = 84212 pps -> guest got 2773 pps

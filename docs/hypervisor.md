@@ -820,3 +820,62 @@ and hash; after a restart it re-checks that region first
   no crash on either host in the 5 h after the fix.
 - **P7 exit test: passed.** Per §5, autoloading nvmm on the Pi
   (`nvmm_load="YES"`) is now allowed; that is a separate decision.
+- nvmm now autoloads on the Pi: `install.sh` sets `nvmm_load="YES"` in
+  rc.conf. Verified by a reboot.
+
+### Network and wake latency (2026-11-25, fork `c2d441328e`)
+
+Test bed: `pi/netvm.sh up nvmm` boots a 4-vCPU Alpine guest on tap60 in
+the FlyNAS bridge, with a pf rdr from genet0:5401 to the guest's
+`netbench.py server`. `netbench-guest.sh` and `netbench-native.sh` drive it
+from the Linux host. Results are in `results/net-native.log`,
+`net-guest-before.log` and `net-wakeup-fixed.log`.
+
+**The bug: a kicked idle vCPU slept out the guest's timer tick.** In the
+guest, a pipe ping-pong between vCPUs took exactly ~997 µs, and TCP
+request/response was ~1 ms. QEMU parks an idle vCPU thread in
+`ppoll(NULL, 0, deadline, mask)` (our `nvmm_wfi_sleep`) and kicks it with
+`pthread_kill(SIG_IPI)`. `dopoll()` sends `nfds == 0` to `nanosleep1()`.
+For a remaining time under one tick, `clock_nanosleep1()` used a systimer
+plus a bare `lwkt_deschedule_self()`, with no PCATCH. The signal was
+queued but nothing woke the thread, so it slept until its deadline (the
+next guest timer, 1 ms at the guest's HZ=1000) and then returned EINTR.
+
+The bug is MI and hits x86 too. It reproduces natively with `pi/wakepong
+sig 300 0 0 T`: per wake ≈ T/2 for any T under a tick (T = 9 ms gives
+4.5 ms, T = 1 ms gives 504 µs). Tick-sized timeouts take the PCATCH
+tsleep path and were fine. The fix uses `tsleep(PCATCH | PINTERLOCKED)`
+woken by a systimer, as kevent's `precise_sleep()` already does.
+
+Ruled out on the way: QEMU's WFI/kick logic, LWKT run-queue order (an
+experiment that yielded to a thread ahead of the vCPU before guest entry
+changed nothing), tokens, and IPI suppression via `gd_npoll`.
+
+| | native | guest before | guest after |
+|---|---|---|---|
+| sig wake, ppoll(0 fds, 1 ms) | 504 → 2.3–8.6 µs | | |
+| pipepong across vCPUs p50 | | 997 µs | 155 µs |
+| pipepong same vCPU p50 | | | 26 µs |
+| TCP rr p50 (min) | 179 µs (96) | 996 µs (621) | 628 µs (522) |
+| TCP rr trans/s | 5523 | 959 | 1510 |
+| TCP send / get MB/s | 96 / — | 27.5 / 19.7 | 27.7 / 19.1 |
+| UDP 64 B: host sends / guest receives (pps) | | 185k / 2.7k | 174k / 4.0k |
+
+**Still open (the next bottlenecks):**
+- Throughput didn't move: about 28 MB/s in and 19 MB/s out, against
+  96 MB/s native.
+- UDP into the guest delivers only ~2% of the offered packets.
+- Each rr transaction costs ~14 MMIO exits to userland (virtio-mmio plus
+  the emulated GIC) and ~5 WFI exits.
+
+Candidates, roughly in order:
+- Find where UDP drops (bridge/tap queue, QEMU's tap read loop, or the
+  virtio rx ring).
+- Count exits per packet, then decide on the in-kernel vGIC (§3.5 stage
+  2) and ioeventfd-style virtio notify.
+- Adaptive GENET RX coalescing. The hardware has a frame threshold and
+  a ring timeout; `if_genet.c` sets neither.
+
+Also seen, not chased: kevent without KEVENT_TIMEOUT_PRECISE, and
+`pthread_cond_timedwait` (umtx), round a 1 ms timeout up to 20 ms (two
+ticks at hz=100).

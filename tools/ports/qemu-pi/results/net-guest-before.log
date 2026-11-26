@@ -1,0 +1,111 @@
+### guest send
+i: Undefined variable.
+cpu busy 37% (sys 17% intr 4%)
+genet0 irq/s 32143
+udp rcvd/s 0, dropped (sockbuf full)/s 0
+  adv/s 4291
+  dabt/s 4284
+  irq/s 2591
+  kick/s 183
+  mem/s 4283
+  mem_rep/s 1308
+  user/s 6169
+  vtimer/s 781
+  vtimer_late/s 96
+  wfi/s 1104
+  1370 337856.5 qemu-system-aarc/qemu-system-aarc -       
+  1370 317264.0 qemu-system-aarc/qemu-system-aarc kqread  
+  1370 180110.4 qemu-system-aarc/qemu-system-aarc -       
+  1370 3686.2 qemu-system-aarc/qemu-system-aarc -       
+  1370  9.1 qemu-system-aarc/qemu-system-aarc nanslp  
+send 27.5 MB/s (266 MB in 10.2 s)
+i: Undefined variable.
+### guest get
+i: Undefined variable.
+cpu busy 37% (sys 18% intr 3%)
+genet0 irq/s 33155
+get 19.7 MB/s (187 MB in 10.0 s)
+udp rcvd/s 0, dropped (sockbuf full)/s 0
+  adv/s 2783
+  dabt/s 2780
+  irq/s 774
+  kick/s 12
+  last_far/s 47104
+  last_gpa/s 13470514
+  last_pc/s 887193
+  mem/s 2779
+  mem_rep/s 715
+  user/s 3639
+  vtimer/s 422
+  vtimer_late/s 53
+  wfi/s 435
+  1370 1961597.5 qemu-system-aarc/qemu-system-aarc nanslp  
+  1370 241028.8 qemu-system-aarc/qemu-system-aarc kqread  
+  1370 17.3 qemu-system-aarc/qemu-system-aarc nanslp  
+  1370 14.5 qemu-system-aarc/qemu-system-aarc -       
+  1370  7.1 qemu-system-aarc/qemu-system-aarc -       
+i: Undefined variable.
+### guest rr
+i: Undefined variable.
+cpu busy 17% (sys 9% intr 0%)
+genet0 irq/s 2876
+udp rcvd/s 0, dropped (sockbuf full)/s 0
+  adv/s 12768
+  dabt/s 12767
+  irq/s 1045
+  kick/s 1
+  mem/s 12768
+  mem_rep/s 1090
+  user/s 16762
+  vtimer/s 1009
+  wfi/s 2985
+  1370 1321685.8 qemu-system-aarc/qemu-system-aarc -       
+  1370 2946.8 qemu-system-aarc/qemu-system-aarc nanslp  
+  1370 267.9 qemu-system-aarc/qemu-system-aarc kqread  
+  1370  3.0 qemu-system-aarc/qemu-system-aarc proc    
+rr 959 trans/s; latency us: min 621 p50 996 p99 1508 max 42126
+i: Undefined variable.
+### guest udp 64 B
+i: Undefined variable.
+udp sent 1849088 pkts of 64 B in 10.0 s = 184906 pps
+cpu busy 59% (sys 34% intr 17%)
+genet0 irq/s 32220
+udp rcvd/s 0, dropped (sockbuf full)/s 0
+  adv/s 2702
+  dabt/s 2701
+  irq/s 3842
+  kick/s 608
+  mem/s 2700
+  mem_rep/s 866
+  user/s 3904
+  vtimer/s 723
+  vtimer_late/s 21
+  wfi/s 481
+  1370 17518.8 qemu-system-aarc/qemu-system-aarc -       
+  1370 4719.7 qemu-system-aarc/qemu-system-aarc nanslp  
+  1370 359.3 qemu-system-aarc/qemu-system-aarc umtxsl  
+i: Undefined variable.
+udp 28566 pkts in 10.69 s = 2672 pps
+### guest udp 1400 B
+i: Undefined variable.
+udp sent 845568 pkts of 1400 B in 10.0 s = 84533 pps
+cpu busy 52% (sys 32% intr 11%)
+genet0 irq/s 42502
+udp rcvd/s 0, dropped (sockbuf full)/s 0
+  adv/s 5223
+  dabt/s 5219
+  irq/s 19081
+  kick/s 1713
+  mem/s 5221
+  mem_rep/s 1543
+  user/s 7499
+  vtimer/s 1355
+  vtimer_late/s 42
+  wfi/s 923
+  1370 3245407.9 qemu-system-aarc/qemu-system-aarc nanslp  
+  1370 1771079.1 qemu-system-aarc/qemu-system-aarc -       
+  1370 938919.9 qemu-system-aarc/qemu-system-aarc kqread  
+  1370 458609.9 qemu-system-aarc/qemu-system-aarc nanslp  
+  1370 1277.1 qemu-system-aarc/qemu-system-aarc nanslp  
+i: Undefined variable.
+udp 37640 pkts in 10.26 s = 3670 pps
