@@ -39,8 +39,12 @@ function _M.sync_dhcp(conn)
     local vms = conn:query(
         "SELECT name, mac_address, ip_address FROM vms " ..
         "WHERE mac_address IS NOT NULL AND ip_address IS NOT NULL") or {}
-    local f = io.open(RUN_DIR .. "/dhcp-hosts", "w")
-    if not f then return end
+    local f, err = io.open(RUN_DIR .. "/dhcp-hosts", "w")
+    if not f then
+        -- Guests then get no address at all (reservations only).
+        ngx.log(ngx.ERR, "vmnet: cannot write dhcp-hosts: ", err)
+        return
+    end
     for _, v in ipairs(vms) do
         f:write(v.mac_address .. "," .. v.ip_address .. "," .. v.name .. "\n")
     end

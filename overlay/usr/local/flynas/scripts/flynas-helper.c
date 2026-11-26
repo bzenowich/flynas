@@ -1838,10 +1838,17 @@ static void start_dnsmasq(void)
     long pid = read_pidfile(DNSMASQ_PID);
     if (pid > 0 && kill((pid_t)pid, 0) == 0)
         return;   /* already running */
-    /* hostsfile must exist before dnsmasq starts */
-    if (access(DHCP_HOSTS, F_OK) != 0) {
-        FILE *f = fopen(DHCP_HOSTS, "w");
-        if (f) fclose(f);
+    /*
+     * The hostsfile must exist before dnsmasq starts, and the API (www,
+     * group flynas) rewrites it (vmnet.sync_dhcp): group-writable, or
+     * after a reboot with the NAT network on (the bridge comes up before
+     * any API write, /var/run is empty) no guest ever gets a reservation.
+     * The directory is setgid flynas, so the group is right already.
+     */
+    int hfd = open(DHCP_HOSTS, O_WRONLY | O_CREAT, 0664);
+    if (hfd >= 0) {
+        fchmod(hfd, 0664);
+        close(hfd);
     }
     char *args[] = { "dnsmasq", "-C", DNSMASQ_CONF, NULL };
     run(DNSMASQ_CMD, args);   /* dnsmasq daemonizes itself */
