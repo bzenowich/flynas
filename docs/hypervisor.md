@@ -1057,9 +1057,46 @@ slices), with its first 4 GB filled with random data:
     counted `blk_err`.
   - Two `hammer2 bulkfree` passes (stage, then free) brought used space
     from 18.4 GB down to 4.9 GB.
-  - Automatic reclaim is the next item.
+  - Fixed by auto reclaim (hammer2-raid6 `8b23e35`, see below).
 - **FreeBSD `timeout(1)` reaps all descendants**, so `timeout sh netvm.sh up`
   kills the backgrounded QEMU when it returns.
 - **Seen once:** QEMU's VDEV op got ENODEV from `tap_kattach()`, and it did
   not recur. `vnet_create` now logs the fp/vnode/dev-ops state when the
   attach fails.
+
+### Sequential I/O and auto reclaim (2026-11-26, fork `1d5675152b`, `7b9b5f4df8`; hammer2-raid6 `8b23e35`)
+`pi/seqtest.sh vio|qemu [WORKERS]` remounts the array (cold cache),
+boots the guest and runs four 12 s fio jobs on vblk0.
+
+- **arm64 `pmap_fault_page_quick`** was a stub returning NULL, so each
+  guest-page hold in vblk took the full `vm_fault_page()`. The real
+  version (PTE lookup under `pm_spin`, hold or busy) closed most of the
+  read gap.
+- **Worker count** (`debug.nvmm_vio.blk_workers`, 8/16/32) made no
+  difference. Default 16.
+- **Write sequential hint** (`debug.nvmm_vio.blk_wseq`, default 1):
+  hammer2 then writes behind the stream. Without it 70–77 MB/s.
+
+| fio (kernel #8+) | in-kernel blk | QEMU virtio-blk-pci |
+|---|---|---|
+| seq read 1M qd16, cold | 206–208 MB/s | 213.5 MB/s |
+| seq read 1M qd16, warm | 318–321 MB/s | 332 MB/s |
+| seq read 128k qd4 | 253–271 MB/s | 251 MB/s |
+| seq write 1M qd16 | 80–95 MB/s (hint) | 83–84 MB/s |
+
+**Auto reclaim** (hammer2-raid6 `docs/capacity.md`, "Auto reclaim"): the
+per-device bulkfree thread runs two passes when the data rows or the
+metadata zone fall under `vfs.hammer2.autoreclaim_pct` (default 25%)
+free. `pi/reclaimtest.sh [SECS]` runs fio randwrite 4k qd16 on vblk0 and
+samples df, `autoreclaim_runs` and `blk_err`. 10 min from 66% used: one
+run at 73% freed 139648 rows (23.2 GB -> 6.1 GB used) within a 15 s
+sample, `blk_err` 0, fio 730 iops throughout.
+
+- Space amplification under 4k random overwrites is large: about 30 MB/s
+  of rows consumed for 2.9 MB/s written. A row is held until its last
+  live column dies (no hole reuse), so each rewritten 4k block can pin a
+  64 KB column. Reclaim keeps up with it, but a denser layout for small
+  overwrites (database pages) would cut the churn.
+- The timed wait of the upstream bulkfree thread never returned:
+  `hammer2_thr_wait_any()` tested `ETIMEDOUT`, but `tsleep()` returns
+  `EWOULDBLOCK`.
