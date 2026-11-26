@@ -10,9 +10,10 @@
 #   FLYNAS_RUNTIME=/path/flynas-runtime-aarch64.tgz
 #       install a prebuilt web stack + helper instead of pkg + cc: the
 #       Raspberry Pi, which has neither (built by bin/arm-flynas-runtime)
-#   FLYNAS_NVMM=yes
-#       aarch64: load the arm64 NVMM backend at boot (needs a kernel that
-#       booted at EL2 and /boot/kernel/nvmm.ko); app VMs then run under it
+#   FLYNAS_NVMM=no
+#       aarch64: do not load the arm64 NVMM backend at boot (default: load
+#       it when the kernel booted at EL2 and /boot/kernel/nvmm.ko exists);
+#       app VMs then run under QEMU TCG
 #   FLYNAS_QEMU=/path/qemu-aarch64-dragonfly.tgz
 #       install a prebuilt QEMU (built by bin/arm-qemu); on aarch64 this is
 #       what enables app VMs (TCG emulation, no NVMM)
@@ -239,19 +240,22 @@ if ! grep -q '^nvmm_load' /boot/loader.conf 2>/dev/null; then
 fi
 kldstat -q -m nvmm 2>/dev/null || kldload nvmm 2>/dev/null \
     || warn "could not load nvmm now; it will load at the next boot"
-elif [ "${FLYNAS_NVMM:-no}" = yes ] && [ -f /boot/kernel/nvmm.ko ] &&
+elif [ "${FLYNAS_NVMM:-yes}" = yes ] && [ -f /boot/kernel/nvmm.ko ] &&
      [ "$(sysctl -n machdep.hyp.el2 2>/dev/null)" = 1 ]; then
-    # arm64 NVMM (docs/hypervisor.md): opt-in until the P7 soak has run.
-    # The helper uses it whenever /dev/nvmm exists, TCG otherwise.
-    step "Enabling NVMM on $ARCH (FLYNAS_NVMM=yes)"
-    if ! grep -q '^nvmm_load' /boot/loader.conf 2>/dev/null; then
-        echo 'nvmm_load="YES"' >> /boot/loader.conf
+    # arm64 NVMM (docs/hypervisor.md, P7 soak passed 2026-11-25). The
+    # helper uses it whenever /dev/nvmm exists, TCG otherwise. The Pi
+    # boots kernel8.img straight from the firmware, with no loader to
+    # read loader.conf, so load it from rc.conf: rc.d/modules kldloads
+    # every X_load="YES" there. FLYNAS_NVMM=no opts out.
+    step "Enabling NVMM on $ARCH"
+    if ! grep -q '^nvmm_load' /etc/rc.conf 2>/dev/null; then
+        echo 'nvmm_load="YES"' >> /etc/rc.conf
     fi
     kldstat -q -m nvmm 2>/dev/null || kldload nvmm 2>/dev/null \
         || warn "could not load nvmm now; it will load at the next boot"
 else
     # the helper runs guests under TCG unless nvmm is loaded
-    step "App VMs run emulated on $ARCH (QEMU TCG; FLYNAS_NVMM=yes for NVMM)"
+    step "App VMs run emulated on $ARCH (QEMU TCG: no EL2 or no /boot/kernel/nvmm.ko)"
 fi
 
 # --- Guest network prerequisites ---
