@@ -1126,7 +1126,14 @@ So guests keep ext4 (or XFS), and the app recipes
   qcow2 frees the clusters and reuses them, so the image does not grow
   with deleted data. QEMU cannot punch holes in a raw file on DragonFly
   (no `FALLOC_FL_PUNCH_HOLE`); the block layer drops the ENOTSUP, so the
-  option is harmless there. The in-kernel vblk does not take discard yet.
+  option is harmless there. The in-kernel vblk (§3.7) takes discard and
+  write zeroes for any image, raw included: it writes zeros, and hammer2
+  frees an all-zero block at flush instead of storing it (files with a
+  check code, the default). Only whole 64 KB blocks of a discard are
+  zeroed (`discard_granularity` 65536). The space is back after
+  bulkfree, which auto reclaim runs when a zone gets low. Pi
+  (`pi/discardtest.sh`): `blkdiscard` of 2 GB in 12 s, reads back zeros,
+  2052 MB freed by two bulkfree passes, unaligned `blkdiscard -z` exact.
 - never `nobarrier`, never a database's fsync off, and keep InnoDB's
   doublewrite and Postgres's `full_page_writes`: a 16 KB or 8 KB page is
   several 4 KB guest sectors and hammer2 cannot stop a crash tearing it.
