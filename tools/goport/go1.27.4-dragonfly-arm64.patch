@@ -4389,27 +4389,6 @@ index ec6368e8..a5ddd610 100644
  	{"freebsd", "386"}:     {CgoSupported: true},
  	{"freebsd", "amd64"}:   {CgoSupported: true},
  	{"freebsd", "arm"}:     {CgoSupported: true},
-diff --git a/src/runtime/asm_arm64.s b/src/runtime/asm_arm64.s
-index d8b91b27..8af9974c 100644
---- a/src/runtime/asm_arm64.s
-+++ b/src/runtime/asm_arm64.s
-@@ -698,6 +698,16 @@ CALLFN(·call1073741824, 1073741824)
- TEXT runtime·procyieldAsm(SB),NOSPLIT,$0-0
- 	MOVWU	cycles+0(FP), R0
- 	CBZ	 R0, done
-+#ifdef GOOS_dragonfly
-+	// The DragonFly arm64 kernel does not (yet) set CNTKCTL_EL1.EL0VCTEN,
-+	// so CNTFRQ_EL0/CNTVCT_EL0 trap with SIGILL at EL0.  Spin with YIELD
-+	// instead, roughly one iteration per ns.
-+yieldloop:
-+	YIELD
-+	SUBW	$1, R0
-+	CBNZ	R0, yieldloop
-+	RET
-+#endif
- 	//Prevent speculation of subsequent counter/timer reads and memory accesses.
- 	ISB     $15
- 	// If the delay is very short, just return.
 diff --git a/src/runtime/defs_dragonfly_arm64.go b/src/runtime/defs_dragonfly_arm64.go
 new file mode 100644
 index 00000000..48aab883

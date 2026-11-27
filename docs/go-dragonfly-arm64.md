@@ -18,9 +18,9 @@ Files:
 - `tools/goport/build.sh WORKDIR`: clones go1.27.4, applies the patch,
   fetches the go1.27.4 linux-amd64 bootstrap and runs make.bash (about 5
   min under flock).
-- `tools/goport/kernel-cntkctl-el0vcten.patch`: a kernel fix that Go 1.27
-  needs (§2.8). It is **not applied or deployed**. The Go patch carries a
-  workaround until the kernel has it.
+- `tools/goport/kernel-cntkctl-el0vcten.patch`: the kernel fix that Go
+  1.27 needs (§2.8). Applied to the fork and running on the Pi since
+  2026-11-27 (kernel #15); the Go patch no longer carries a workaround.
 - `tools/goport/tests/{stress,fsrv}.go`: the spike programs.
 
 Use:
@@ -47,7 +47,6 @@ GOOS/GOARCH tables (one-line edits).
 | runtime | `signal_dragonfly_arm64.go` (new) | `signal_freebsd_arm64.go` with our mcontext field names (`mc_x[]`, `mc_lr`, `mc_sp`, `mc_elr`) |
 | runtime | `rt0_dragonfly_arm64.s`, `os_dragonfly_arm64.go` (new) | Same as FreeBSD: x0 points to argc/argv; cputicks = nanotime |
 | runtime | `signal_arm64.go`, `tls_arm64.h` | Add dragonfly to the GOOS list; TLS via TPIDR_EL0 (only matters for cgo) |
-| runtime | `asm_arm64.s` | **Workaround:** under `GOOS_dragonfly`, `procyieldAsm` spins on YIELD instead of CNTVCT_EL0 (§2.8) |
 | syscall | `asm_dragonfly_arm64.s` | `asm_freebsd_arm64.s` unchanged: same SVC ABI |
 | syscall | `syscall_dragonfly_arm64.go`, `z{errors,syscall,sysnum,types}_dragonfly_arm64.go` | Copies of amd64 with the build tags changed. Valid because the machine typedefs are identical (§2.9). They should be regenerated properly later (§3.2) |
 | x/sys/unix (cmd/vendor) | same 5 files plus `asm_bsd_arm64.s` tag | Needed for the native toolchain (`go build cmd` cross-compiles cleanly). Third-party programs need the same files in their `golang.org/x/sys` (e.g. logrus pulls in x/sys/unix on BSD) |
@@ -194,11 +193,11 @@ Go 1.27's `procyield` measures its spin with the virtual counter on
 - NVMM already saves and restores CNTKCTL_EL1 across the world switch
   (`dev/virtual/nvmm/aarch64/nvmm_aarch64_hypasm.S:85,131`), so guests
   cannot clobber the host value.
-- The patch is untested. It needs a kernel build and a Pi reboot, which
-  was not done (other agents were using the Pi).
-- Until then, the Go patch replaces the counter loop with a YIELD loop
-  under `GOOS_dragonfly`. Drop that hunk once the kernel fix is
-  deployed.
+- Deployed 2026-11-27 (fork `4854f41e14`, Pi kernel #15). A static C test doing `mrs
+  cntvct_el0` twice at EL0 printed a delta of 2 ticks (CNTFRQ 54 MHz);
+  on #14 the same binary died with SIGILL. The YIELD-loop workaround in
+  `asm_arm64.s` is dropped from the Go patch; the rebuilt hello and
+  stress pass on #15 with `procyieldAsm` reading CNTVCT_EL0.
 
 ### 2.9 Machine types
 
@@ -262,7 +261,8 @@ and the ABI matched FreeBSD/arm64 almost everywhere.
 
 **Done (spike).** For an engineer redoing it from scratch with this
 document: **1-2 engineer-days**, plus **0.5 day** to build, deploy and
-verify the CNTKCTL kernel fix and drop the Go workaround.
+verify the CNTKCTL kernel fix and drop the Go workaround (done
+2026-11-27).
 
 ### 3.2 Passing most of all.bash: about 2-3 engineer-weeks with cgo, 1-1.5 without
 
@@ -286,7 +286,6 @@ The patch touches few shared files:
 - `cmd/link/internal/arm64/obj.go`
 - `tls_arm64.h`
 - `signal_arm64.go`
-- the `asm_arm64.s` workaround (gone after the kernel fix)
 - the x/sys `asm_bsd_arm64.s` tag
 
 Everything else is new files, which do not conflict. Rebasing per Go
@@ -334,6 +333,9 @@ keep a private patch** (`tools/goport/`), rebased per Go release.
   - One client: 116 MB/s.
   - 8 parallel clients: 512 MiB in 4.58 s (about 112 MB/s, GbE wire
     speed). sendfile path.
+- **Without the workaround** (2026-11-27, kernel #15, toolchain rebuilt
+  from the patch minus the `asm_arm64.s` hunk): hello and all 8 stress
+  checks pass again (sleep 51.0 ms, preempt 11.4 ms).
 - **std tests** (`go test -c` on the host, run on the Pi with `-short`
   and a minimal GOROOT for testdata):
 
@@ -359,7 +361,6 @@ Not tested:
 - the Seafile Go fileserver itself (it needs x/sys/unix and a MySQL
   driver; with the x/sys files from the patch it should cross-build
   with CGO_ENABLED=0)
-- the kernel CNTKCTL patch
 
 ## 5. Recommendation
 
@@ -369,8 +370,8 @@ in the Linux VM).
 
 Next steps, in order:
 
-1. Apply and deploy `kernel-cntkctl-el0vcten.patch`, then drop the
-   `asm_arm64.s` hunk.
+1. ~~Apply and deploy `kernel-cntkctl-el0vcten.patch`, then drop the
+   `asm_arm64.s` hunk.~~ Done 2026-11-27 (kernel #15).
 2. Patch `golang.org/x/sys` and cross-build a real server (Seafile's
    fileserver) to find what third-party code needs.
 3. Only if needed: regenerate the z-files and do cgo.

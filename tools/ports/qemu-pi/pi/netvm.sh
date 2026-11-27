@@ -4,7 +4,11 @@
 # eth1 = tap on the FlyNAS flynas0 NAT bridge, 10.77.0.60, the path app VMs
 # use. pf rdr forwards genet0 port 5401 (tcp+udp) to the guest's
 # netbench.py server, as a FlyNAS port forward does.
-W=/vm/qemu-pi N=/vm/netbench G=$N/G
+# One assignment per line: DragonFly's sh expands a line's words before
+# assigning (G=$N/G on N's line gave /G).
+W=/vm/qemu-pi
+N=/vm/netbench
+G=$N/G
 BASE=$W/img/alpine-3.24.4-aarch64-cloudinit-r0.qcow2 K=$W/seed/id_guest
 HELPER=/usr/local/flynas/bin/flynas-helper
 gssh() { ssh -n -i $K -p 2241 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 alpine@127.0.0.1 "$@"; }

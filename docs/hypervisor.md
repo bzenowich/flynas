@@ -545,21 +545,19 @@ FlyNAS integration (helper argument + validation, recipe fstab, UI
 choice of share) about a day; xattrs (Docker overlay on the share is
 not a goal), READDIRPLUS, uid squash and DAX are follow-ups.
 
-**Known blocker: EFI boot.** With the fs device present, the guest's
-UEFI firmware (`edk2-aarch64-code.fd`, ArmVirtQemu) hangs before grub
-hands over to Linux; without it the same guest boots in 24–30 s. QMP
-`info registers` plus a frame-pointer walk puts the vCPU in a
-MicroSecondDelay polling loop called from VirtioFsDxe (firmware image
-offsets 0x6ea08/0x70868/0x746c4 fall inside its PE image), and the
-device never sees a QUEUE_NOTIFY (`debug.nvmm_vio` notify and fs_req
-unchanged). So the firmware's own virtio-fs driver binds our device and
-waits for something it never gets; it does not reach the point of
-sending FUSE_INIT. Next step: read edk2 VirtioFsDxe (`VirtioFsInit`,
-`VirtioFsSendReceive`) against our register model (status sequence,
-QUEUE_NUM_MAX, which queues it enables). The prototype boots Linux
-directly (`fsvm.sh` `DIRECT=1`: the image's own vmlinuz/initramfs);
-FlyNAS VMs boot through EFI, so this must be fixed (or the device
-hidden from the firmware) before integration.
+**EFI boot (fixed 2026-11-27).** With the fs device present the guest's
+UEFI firmware (`edk2-aarch64-code.fd`, ArmVirtQemu) used to hang before
+grub handed over to Linux. QMP `info registers` and a frame-pointer walk
+put the vCPU in a delay-and-poll loop under VirtioFsDxe (firmware offsets
+0x6ea08/0x70868/0x746c4). Cause: edk2's VirtioFsDxe never calls
+SetQueueNum, so its virtio-mmio v2 `SetQueueAddress` writes QUEUE_NUM 0
+before QUEUE_READY, for a ring it built QUEUE_NUM_MAX long. `vq_enable`
+rejected num 0 and left the queue dead, and the firmware polled the used
+ring forever. QEMU's own devices accept it (`virtio_queue_set_num`
+ignores 0 and vring.num keeps its default). `vq_enable` now takes num 0
+as num_max. VirtioBlkDxe and VirtioNetDxe call SetQueueNum, which is why
+vblk and vnet never hit it. Verified on the Pi: EFI boot with the fs
+device in 24 s, and the functional checks pass.
 
 ## 4. Phases and exit tests
 
@@ -1301,7 +1299,7 @@ Design and option choice in §3.8. In-kernel device type 3
 (`NVMM_AARCH64_VDEV_FS`) in `nvmm_aarch64_vio.c`, FUSE 7.28 over DragonFly
 VFS from the vblk worker kthreads; QEMU `-object
 nvmm-vdev,dev=fs,file=DIR,tag=TAG` (patch 0020). Test guest:
-`tools/ports/qemu-pi/pi/fsvm.sh` (slirp only, `DIRECT=1` because of the
+`tools/ports/qemu-pi/pi/fsvm.sh` (slirp only, `DIRECT=1` at first because of the
 EFI hang in §3.8). Pi, kernel #14, test module loaded from
 `/vm/vfs/nvmm-vfs.ko` (not installed in `/boot/kernel`; the old one is
 backed up as `nvmm-pre-vfs.ko`), share on the RAID6 hammer2 `/data`,
@@ -1320,5 +1318,22 @@ Alpine 6.18 guest, 4 vCPU / 2 GB, seafpi running idle alongside.
   166. vblk reference (§3.7, not the same session) 80–95 / 206–321.
 - **Counters:** 86k requests, errors are lookups' ENOENT, no broken
   queues; fs_nodes and fs_fhs back to 0 after guest shutdown.
-- **Left:** the EFI hang, FlyNAS helper/recipe integration, a same-session
-  vblk comparison, xattrs/READDIRPLUS/uid squash/DAX.
+- **EFI fix (2026-11-27, Pi kernel #15, fork `a85b2c7402`, gtimer
+  EL0VCTEN `4854f41e14` in the same kernel):** module installed as `/boot/kernel/nvmm.ko` (old one
+  kept as `nvmm-pre-vfs.ko`). `fsvm.sh up` without `DIRECT` (EFI pflash,
+  as FlyNAS VMs boot) comes up in 24 s with the fs device. The firmware's
+  driver sends one request; then Linux mounts it. The same functional
+  list passes, a 512 MB random file has the same sha256 in the guest
+  after drop_caches and on the host, and fs_nodes and fs_fhs are back to
+  0 after shutdown. seafpi (vnet + qcow2 disk) boots and serves on the
+  same module.
+- **After the #15 reboot** nothing brought seafpi back by itself: the
+  RAID6 array holding its image (`@VBLK` on da0s1-da3s1, mounted at
+  `/data/r6pi`) is a hand mount, not a FlyNAS volume, and FlyNAS does not
+  start VMs at boot (the DB row still said `running`). By hand: mount the
+  array, `flynas-helper vmstart ...`, then `netbridge up genet0`, `addm`
+  the tap to flynas0, rewrite `dhcp-hosts`/`fwd-spec` from the DB,
+  `dhcpreload`, `pffwd genet0` (what `vmnet.lua` does). VM autostart at
+  boot is a FlyNAS gap.
+- **Left:** FlyNAS helper/recipe integration, a same-session vblk
+  comparison, xattrs/READDIRPLUS/uid squash/DAX.
