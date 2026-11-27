@@ -1,0 +1,203 @@
+#cloud-config
+# FlyNAS app recipe: Seafile CE 13 (seafile-mc + MariaDB + Redis, the
+# upstream compose minus Caddy and SeaDoc) with FlyNAS SSO via Seahub's
+# OAuth client. Images are multi-arch (amd64 + arm64).
+# Double-brace placeholders are filled by util/cloudinit.render at first Start;
+# the once-only OIDC secret rides in this seed (root 0600) into the guest.
+write_files:
+  - path: /root/provision-app.sh
+    permissions: '0700'
+    content: |
+      #!/bin/sh
+      # All output goes to the serial console (this image's /dev/console is
+      # the framebuffer, not the serial port — write it explicitly).
+      set -eu
+      CON=/dev/ttyS0; [ -c /dev/ttyAMA0 ] && CON=/dev/ttyAMA0
+      log() { echo "===FLYNAS-APP: $*" > $CON; }
+
+      # Guest storage (dfly/docs/hypervisor.md, "Guest filesystems"). The
+      # disk is a qcow2 image on hammer2-raid6, which checksums, mirrors and
+      # snapshots it, but keep ext4's journal: it makes the guest's own
+      # multi-block updates atomic, which hammer2 below cannot. What helps:
+      # noatime (an atime update is a copy-on-write underneath) and a weekly
+      # fstrim (virtio discard -> qcow2 frees the clusters for reuse).
+      # Never mount with nobarrier and never turn off a database's fsync:
+      # the guest's flushes are what make it crash-safe on hammer2.
+      log "guest storage: noatime, weekly fstrim"
+      awk '$2 == "/" && $4 !~ /noatime/ { $4 = $4 ",noatime" } { print }' \
+        /etc/fstab > /etc/fstab.new && mv /etc/fstab.new /etc/fstab
+      mount -o remount,noatime / || log "remount noatime failed"
+      if command -v fstrim >/dev/null 2>&1; then
+        printf '#!/bin/sh\nfstrim / >/dev/null 2>&1 || true\n' > /etc/periodic/weekly/fstrim
+        chmod 755 /etc/periodic/weekly/fstrim
+        rc-update add crond default >/dev/null 2>&1 || true
+        rc-service crond start >/dev/null 2>&1 || true
+        fstrim / 2>/dev/null && log "fstrim: discard works" ||
+          log "fstrim: the disk does not take discard (old helper?)"
+      fi
+
+      log "installing docker"
+      # iptables: Docker's -p publishing (DNAT) needs it; minimal Alpine
+      # lacks it and the published port is silently unreachable.
+      apk add --no-cache docker docker-cli-compose iptables ip6tables openssl
+
+      log "starting cgroups + docker"
+      rc-update add cgroups boot
+      rc-service cgroups start
+      # default runlevel: docker needs `net` (see the Forgejo recipe)
+      rc-update add docker default
+      rc-service docker start
+      t0=$(date +%s); up=no
+      while [ $(( $(date +%s) - t0 )) -lt 1200 ]; do
+        timeout 90 docker info >/dev/null 2>&1 && { up=yes; break; }
+        sleep 2
+      done
+      log "docker daemon: $( [ $up = yes ] && echo up || echo NOT up) after $(( $(date +%s) - t0 ))s"
+
+      # The browser-facing host[:port] (FlyNAS port-forward). Seafile builds
+      # SERVICE_URL and FILE_SERVER_ROOT (/seafhttp, uploads and downloads)
+      # from it, so it must be what the browser uses, not the guest IP.
+      ROOT='{{ROOT_URL}}'
+      HOST=${ROOT#*://}; HOST=${HOST%/}
+      D=/opt/seafile; mkdir -p $D; cd $D
+
+      if [ ! -f .env ]; then
+        log "writing compose files"
+        rnd() { openssl rand -hex "$1"; }
+        ADMINPW=$(rnd 12)
+        umask 077
+        cat > .env <<EOF
+      SEAFILE_SERVER_HOSTNAME=$HOST
+      SEAFILE_SERVER_PROTOCOL=http
+      TIME_ZONE=Etc/UTC
+      JWT_PRIVATE_KEY=$(rnd 24)
+      SEAFILE_MYSQL_DB_PASSWORD=$(rnd 16)
+      INIT_SEAFILE_MYSQL_ROOT_PASSWORD=$(rnd 16)
+      INIT_SEAFILE_ADMIN_EMAIL=admin@flynas.local
+      INIT_SEAFILE_ADMIN_PASSWORD=$ADMINPW
+      REDIS_PASSWORD=$(rnd 16)
+      EOF
+        # Local admin, for Seafile's admin pages: SSO users are ordinary
+        # users. Kept in the guest only (root 0600), never on the console.
+        printf 'admin@flynas.local %s\n' "$ADMINPW" > /root/seafile-admin.txt
+        umask 022
+        cat > compose.yml <<'EOF'
+      services:
+        db:
+          # Leave InnoDB's durability on (innodb_flush_log_at_trx_commit=1,
+          # doublewrite on): a 16 KB page is four 4 KB guest sectors, and
+          # hammer2 below cannot stop a crash tearing it.
+          image: mariadb:10.11
+          container_name: seafile-mysql
+          restart: unless-stopped
+          environment:
+            - MYSQL_ROOT_PASSWORD=${INIT_SEAFILE_MYSQL_ROOT_PASSWORD}
+            - MYSQL_LOG_CONSOLE=true
+            - MARIADB_AUTO_UPGRADE=1
+          volumes:
+            - /opt/seafile-mysql/db:/var/lib/mysql
+          healthcheck:
+            test: ["CMD", "/usr/local/bin/healthcheck.sh", "--connect", "--innodb_initialized"]
+            interval: 20s
+            start_period: 30s
+            timeout: 5s
+            retries: 30
+        redis:
+          image: redis:7-alpine
+          container_name: seafile-redis
+          restart: unless-stopped
+          command: ["sh", "-c", "redis-server --requirepass \"$$REDIS_PASSWORD\""]
+          environment:
+            - REDIS_PASSWORD=${REDIS_PASSWORD}
+        seafile:
+          image: seafileltd/seafile-mc:13.0-latest
+          container_name: seafile
+          restart: unless-stopped
+          ports:
+            - "80:80"
+          volumes:
+            - /opt/seafile-data:/shared
+          environment:
+            - SEAFILE_MYSQL_DB_HOST=db
+            - SEAFILE_MYSQL_DB_PORT=3306
+            - SEAFILE_MYSQL_DB_USER=seafile
+            - SEAFILE_MYSQL_DB_PASSWORD=${SEAFILE_MYSQL_DB_PASSWORD}
+            - INIT_SEAFILE_MYSQL_ROOT_PASSWORD=${INIT_SEAFILE_MYSQL_ROOT_PASSWORD}
+            - SEAFILE_MYSQL_DB_CCNET_DB_NAME=ccnet_db
+            - SEAFILE_MYSQL_DB_SEAFILE_DB_NAME=seafile_db
+            - SEAFILE_MYSQL_DB_SEAHUB_DB_NAME=seahub_db
+            - TIME_ZONE=${TIME_ZONE}
+            - INIT_SEAFILE_ADMIN_EMAIL=${INIT_SEAFILE_ADMIN_EMAIL}
+            - INIT_SEAFILE_ADMIN_PASSWORD=${INIT_SEAFILE_ADMIN_PASSWORD}
+            - SEAFILE_SERVER_HOSTNAME=${SEAFILE_SERVER_HOSTNAME}
+            - SEAFILE_SERVER_PROTOCOL=${SEAFILE_SERVER_PROTOCOL}
+            - SITE_ROOT=/
+            - NON_ROOT=false
+            - JWT_PRIVATE_KEY=${JWT_PRIVATE_KEY}
+            - ENABLE_GO_FILESERVER=true
+            - ENABLE_SEADOC=false
+            - CACHE_PROVIDER=redis
+            - REDIS_HOST=redis
+            - REDIS_PORT=6379
+            - REDIS_PASSWORD=${REDIS_PASSWORD}
+            - ENABLE_NOTIFICATION_SERVER=false
+            - ENABLE_SEAFILE_AI=false
+            - ENABLE_FACE_RECOGNITION=false
+          depends_on:
+            db:
+              condition: service_healthy
+            redis:
+              condition: service_started
+      EOF
+      fi
+
+      log "pulling images"
+      for t in 1 2 3; do docker compose pull -q && break; sleep 10; done
+      log "starting seafile"
+      docker compose up -d
+
+      # First start creates the databases, the admin and conf/; wait for
+      # Seahub to answer before touching its settings.
+      ping_ok() { wget -qO- http://127.0.0.1/api2/ping/ 2>/dev/null | grep -q pong; }
+      t0=$(date +%s)
+      while [ $(( $(date +%s) - t0 )) -lt 1800 ]; do ping_ok && break; sleep 5; done
+      log "seahub: $(ping_ok && echo up || echo NOT up) after $(( $(date +%s) - t0 ))s"
+
+      S=/opt/seafile-data/seafile/conf/seahub_settings.py
+      if [ -f $S ] && ! grep -q 'FlyNAS SSO' $S; then
+        log "configuring FlyNAS OAuth"
+        # Explicit endpoints (Seahub has no discovery): authorize is the
+        # browser-facing FlyNAS URL; token and userinfo are server-to-server
+        # over the NAT bridge. OAUTH_REDIRECT_URL must equal the registered
+        # redirect_uri exactly.
+        cat >> $S <<'EOF'
+
+      # --- FlyNAS SSO (written by the FlyNAS recipe) ---
+      ENABLE_OAUTH = True
+      OAUTH_CREATE_UNKNOWN_USER = True
+      OAUTH_ACTIVATE_USER_AFTER_CREATION = True
+      OAUTH_ENABLE_INSECURE_TRANSPORT = True
+      OAUTH_CLIENT_ID = '{{CLIENT_ID}}'
+      OAUTH_CLIENT_SECRET = '{{CLIENT_SECRET}}'
+      OAUTH_REDIRECT_URL = '{{ROOT_URL}}oauth/callback/'
+      OAUTH_PROVIDER = 'flynas'
+      OAUTH_PROVIDER_DOMAIN = 'flynas'
+      OAUTH_AUTHORIZATION_URL = '{{AUTHORIZE_URL}}'
+      OAUTH_TOKEN_URL = '{{ISSUER}}/token'
+      OAUTH_USER_INFO_URL = '{{ISSUER}}/userinfo'
+      OAUTH_SCOPE = ['openid', 'profile', 'email']
+      OAUTH_ATTRIBUTE_MAP = {
+          'sub': (True, 'uid'),
+          'name': (False, 'name'),
+          'email': (False, 'contact_email'),
+      }
+      EOF
+        docker compose restart seafile
+        t0=$(date +%s)
+        while [ $(( $(date +%s) - t0 )) -lt 600 ]; do ping_ok && break; sleep 5; done
+        log "seahub after OAuth config: $(ping_ok && echo up || echo NOT up)"
+      fi
+
+      log "provisioning DONE"
+runcmd:
+  - [ sh, -c, "c=/dev/ttyS0; [ -c /dev/ttyAMA0 ] && c=/dev/ttyAMA0; /root/provision-app.sh > $c 2>&1 || echo '===FLYNAS-APP: provision-app.sh errored' > $c" ]

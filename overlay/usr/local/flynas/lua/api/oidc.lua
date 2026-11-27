@@ -77,6 +77,10 @@ local function authorize_base(conn)
     return issuer()
 end
 
+-- Exported for app recipes that take explicit endpoint URLs instead of
+-- discovery (Seafile): the authorize URL must be the browser-facing one.
+_M.authorize_base = authorize_base
+
 -- Bare host (no scheme/port/path) the browser uses to reach FlyNAS and, via
 -- port-forwards, its apps. From config.external_url, else the current request
 -- Host (the admin's browser host at install time). §2.11 #5/#6.

@@ -42,6 +42,10 @@ function _M.render_user_data(conn, vm, tpl)
         CLIENT_ID     = prov.client_id,
         CLIENT_SECRET = prov.oidc_secret,
         ISSUER        = prov.issuer,
+        -- Browser-facing authorize endpoint, for apps configured with
+        -- explicit URLs rather than discovery (Seafile). Start runs in the
+        -- admin's browser request, so this is the host that browser used.
+        AUTHORIZE_URL = oidc.authorize_base(conn) .. "/authorize",
     }
     return cloudinit.render(tpl.cloud_init, vars)
 end

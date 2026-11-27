@@ -113,7 +113,9 @@ end
 -- that pre-date this column). The path is appended to the guest's base URL
 -- to form the registered redirect_uri at install time.
 local OIDC_REDIRECTS = {
-    Seafile     = "/oauth/callback",              -- Seafile OAuth client
+    -- Seahub's route ends in a slash; without it Django 301s the callback
+    -- and the registered redirect_uri no longer matches OAUTH_REDIRECT_URL.
+    Seafile     = "/oauth/callback/",             -- Seafile OAuth client
     Forgejo     = "/user/oauth2/flynas/callback", -- Forgejo OAuth2 source named "flynas"
     -- VaultWarden builds this path itself from $DOMAIN; it is not configurable.
     VaultWarden = "/identity/connect/oidc-signin",
@@ -121,7 +123,7 @@ local OIDC_REDIRECTS = {
 for name, path in pairs(OIDC_REDIRECTS) do
     conn:query(
         "UPDATE app_templates SET oidc_redirect_path = ? " ..
-        "WHERE name = ? AND oidc_redirect_path IS NULL", path, name)
+        "WHERE name = ?", path, name)
 end
 
 -- §2.11 step 4: per-app cloud-init recipe (the guest user-data template,
@@ -134,6 +136,7 @@ migrate_column("app_templates", "cloud_init", "TEXT")
 local RECIPE_DIR = "/usr/local/flynas/lua/recipes"
 local RECIPES = {
     Forgejo     = "forgejo",
+    Seafile     = "seafile",
     VaultWarden = "vaultwarden",
 }
 for name, file in pairs(RECIPES) do
