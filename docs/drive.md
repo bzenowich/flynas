@@ -305,5 +305,144 @@ default `drive.conf` (`root = /var/db/flynas-drive`, `io` = thread or
 inline to match) only when none exists, so the Pi's `root =
 /data/r6pi/drive` stays. `install.sh` also builds `libblake3.so` on
 x86_64 (the Pi's runtime tarball ships it). Run on h2dev (threads=no,
-tls=openssl) and the Pi (threads=yes, tls=libressl); a fresh install
-(`bin/fresh-install`) was not run.
+tls=openssl) and the Pi (threads=yes, tls=libressl; tls=openssl since the
+OpenSSL 3.5 runtime, §6); a fresh install (`bin/fresh-install`) was not run.
+
+## 6. TLS performance: nginx on a private OpenSSL 3.5 with arm64 asm (2026-11-27)
+
+The base LibreSSL 3.6.1 is built `-DOPENSSL_NO_ASM` on arm64
+(`lib/librecrypto/Makefile`; the fork's LibreSSL has no aarch64 asm at all),
+so ChaCha20, Poly1305, AES, GHASH, SHA, bignum and P-256 were all plain C.
+`bin/arm-flynas-runtime` now builds a private static **OpenSSL 3.5.9** and
+links nginx against it. The base system keeps LibreSSL (`/usr/bin/openssl`,
+ssh, `jwt.lua`'s `openssl dgst`). `SSL_LIB=libressl` gives the old build.
+
+- **Version:** 3.5 is the current LTS (supported to 2030-04). 3.0 LTS
+  ended 2026-09 (3.0.22 was its last release), and 3.6/4.x are not LTS.
+- **Configure:** stock `BSD-aarch64` target (perlasm `linux64`, ELF), so no
+  custom `.conf` is needed. `no-shared no-tests no-docs no-async no-engine
+  no-module no-devcryptoeng no-legacy no-ssl3 no-comp`. `no-async` because
+  our libc has no `makecontext`. The asm modules built are chacha-armv8
+  (NEON), poly1305-armv8, vpaes-armv8 and bsaes-armv8 (NEON AES), armv8-mont,
+  ecp_nistz256-armv8, sha1/sha256/sha512-armv8 and keccak1600. GHASH stays
+  C (`gcm_ghash_4bit`): on aarch64 OpenSSL has only the PMULL `ghashv8`
+  (its `ghash-neon` is 32-bit ARM only), and the A72 has no PMULL.
+- **CPU feature detection** (`crypto/armcap.c`): on an unknown BSD,
+  OpenSSL has no `getauxval`/`elf_aux_info` path and falls back to SIGILL
+  probes. Those work on our kernel (EL0 undefined instructions raise
+  SIGILL), but with `machdep.trap_verbose=1` every probe that faults prints
+  a console line, 11 per process start. The build patches armcap.c: on
+  DragonFly arm64, `OPENSSL_armcap_P = ARMV7_NEON` (NEON is architectural
+  in the arm64 ABI), with no probing. So AES/PMULL/SHA are never "detected"
+  on the Pi. `openssl3 info -cpusettings` prints `OPENSSL_armcap=0x1`. The
+  env override still comes first: on a CPU with the crypto extensions, set
+  `OPENSSL_armcap=0x3d` (NEON|AES|SHA1|SHA256|PMULL) in nginx's
+  environment, or better, give the kernel `AT_HWCAP` plus `elf_aux_info()`
+  (docs/go-dragonfly-arm64.md §2.10). The RSA "neonized" Montgomery path
+  needs the MIDR (`ARMV8_CPUID`) and stays off. FlyNAS's cert is ECDSA
+  P-256, so it doesn't matter.
+- **Correctness:** a 3 MB known-answer comparison against the host's
+  OpenSSL 3.0 (ChaCha20, AES-128/256-CTR, AES-CBC enc/dec, SHA-1/256/512,
+  SHA3-256, MD5, Poly1305, GMAC, HMAC) matched byte for byte on the Pi.
+  test-drive.sh pi passed 22/22 and `tools/uitest/test-pi.mjs` passed.
+- **nginx/Lua:** `nginx -V` says "built with OpenSSL 3.5.9", so
+  `scripts/nginx-features.sh` now writes `tls-openssl.conf` on the Pi too.
+  ngx_lua links with `-Wl,-E`, so the libcrypto symbols that are linked in
+  are exported. `resty.sha256`, `resty.random`, `resty.aes` (FFI) and
+  `ngx.hmac_sha1` (TOTP) were checked on a scratch nginx on the Pi.
+- **Size:** nginx (stripped) grew from 1.21 MB to 6.70 MB. The static
+  `openssl` 3.5 binary ships as `/usr/local/bin/openssl3` (6.07 MB) for
+  `speed` and `s_client`. The runtime tarball grew from 4.9 MB to 10.4 MB.
+- **Cipher order** (same `nginx.conf`, plus `tls-openssl.conf`), checked
+  from the host with `openssl s_client`:
+  - the default client gets `TLS_CHACHA20_POLY1305_SHA256`;
+  - a client listing AES-256-GCM, then AES-128-GCM, then ChaCha20 still gets ChaCha20;
+  - an AES-only TLS 1.3 client gets `TLS_AES_128_GCM_SHA256`;
+  - with TLS 1.2: `ECDHE-ECDSA-CHACHA20-POLY1305`, also when AES is listed first, and
+    `ECDHE-ECDSA-AES128-GCM-SHA256` without ChaCha;
+  - Python's default context gets ChaCha20.
+
+### 6.1 Measurements (Pi 4, 1.2 GHz, kernel #17, seafpi running)
+
+`openssl speed`, LibreSSL 3.6.1 `/usr/bin/openssl` against OpenSSL 3.5.9
+`openssl3`, in MB/s (8 KB blocks) or operations/s. seafpi's qemu used about
+10-60% of one CPU during the runs.
+
+| | LibreSSL 1 core | OpenSSL 1 core | LibreSSL `-multi 4` | OpenSSL `-multi 4` |
+|---|---|---|---|---|
+| ChaCha20-Poly1305 (AEAD) | n/a¹ | 213 | n/a¹ | 848 |
+| ChaCha20 alone | 134 | 268 | | |
+| AES-128-GCM | 39.6 | 46.7 | 156 | 181 |
+| ECDSA P-256 sign/s | 242 | 6621 | 979 | 25036 |
+| ECDSA P-256 verify/s | 387 | 2297 | 1301 | 7450 |
+| ECDH P-256 op/s | 269 | 3036 | 1049 | 9371 |
+
+¹ LibreSSL's `speed` can't select its ChaCha20-Poly1305 (EVP_AEAD only).
+Its C ChaCha20 alone is 134 MB/s; with C Poly1305 the AEAD is estimated
+(not measured) at roughly 90-100 MB/s. AES-GCM barely moves: vpaes is
+only ~1.2x the C tables, and GHASH is C in both.
+
+nginx, same Drive setup as §5.1 (`tools/drive/bench.sh`: 8 tus clients,
+64 MB files in 8 MB PATCHes, thread mode; server picks ChaCha20). nginx's
+CPU comes from `lsprof.sh` over 45 s. One binary swap between runs, and
+seafpi's qemu at 58-95% of a CPU, so ±15%:
+
+| run | upload MB/s | nginx CPU | ms CPU per MB | qemu |
+|---|---|---|---|---|
+| LibreSSL #1 | 33.1 | 169% | 51.1 | 63% |
+| LibreSSL #2 | 36.9 | 191% | 51.7 | 58% |
+| OpenSSL #1 | 31.3 | 140% | 44.8 | 95% |
+| OpenSSL #2 | 34.6 | 164% | 47.4 | 65% |
+| (80214d0, LibreSSL, §5.1) | 35.1 | 161% | 46 | |
+
+Download, 4 parallel `curl` GETs of a 64 MB Drive file (page-cached) for 40 s
+(`/drive/api/files/<id>/content`, so no sendfile under TLS). TLS
+handshakes are 8 parallel `openssl s_time -new` from the host for 20 s, with
+full TLS 1.3 handshakes (X25519 + ECDSA P-256 signature):
+
+| | download MB/s | nginx CPU | ms CPU per MB | handshakes/s |
+|---|---|---|---|---|
+| LibreSSL | 80.3 | 174% | 21.7 | 420 |
+| OpenSSL | 104.0 | 119% | 11.4 | 998 |
+
+What it means:
+
+1. **Downloads and handshakes win big.** Download CPU per MB halves, and
+   one Pi now nearly fills GbE (104 MB/s) with CPU to spare. Handshakes
+   go up 2.4x. The ECDSA sign is 27x faster, so the X25519 C code and
+   the kernel/TCP cost per connection now dominate.
+2. **Uploads gain only ~10%** (51 → 45-47 ms/MB), and throughput is
+   unchanged (31-37 MB/s, CPU still saturated). This matches the cipher
+   arithmetic: ChaCha20-Poly1305 at 213 MB/s is ~4.7 ms per MB, against
+   ~10 ms/MB (estimated) for LibreSSL's C. So the AEAD was never most of
+   the 46 vs 23 ms/MB HTTPS-over-HTTP gap in §2. The system split moved
+   from user 32-38% / sys 53-59% (LibreSSL) to user 28-29% / sys 64%
+   (OpenSSL). The remaining upload cost is kernel-side (receive, hammer2
+   write, the thread-pool hand-off) plus per-record overhead.
+   **Hypothesis, not measured:** without `read_ahead`, OpenSSL and
+   LibreSSL `SSL_read` each record with two `recv()` calls (the 5-byte
+   header, then the body), about 128 syscalls per MB against a handful
+   for plain HTTP's large reads. `SSL_CTX_set_read_ahead()` needs a small
+   nginx patch (no directive exists). A ktrace count on the Pi would
+   confirm it first.
+3. **AES-GCM is still ~4.5x slower than ChaCha20** on the A72, so the
+   ChaCha20-first server order (§5.1) stays essential.
+
+### 6.2 Porting the asm into the base LibreSSL? Not worth it
+
+The fork's LibreSSL 3.6.1 wires up only x86_64 perlasm, and every other
+architecture builds `-DOPENSSL_NO_ASM`. An arm64 port would mean importing
+the chacha/poly1305/vpaes/armv8-mont/nistz256 perlasm plus the dispatch
+glue: an armcap equivalent, and asm entry points in `chacha.c`/`poly1305.c`,
+which are C-only (chacha-merged, poly1305-donna). Only x86_64 is wired
+for P-256 nistz256. That is a sizable fork divergence. The base users
+don't need it:
+- **OpenSSH:** its default `chacha20-poly1305@openssh.com`, curve25519
+  and ed25519 are OpenSSH's own C, not libcrypto, so they would not speed
+  up.
+- **Other base tools** (fetch, pkg, `jwt.lua`'s CLI calls) are not
+  throughput paths.
+
+nginx is the only hot TLS consumer, and it now has its own OpenSSL. If ssh
+throughput matters later, the lever is in OpenSSH (a NEON ChaCha20 in its
+`chacha.c`), not in libcrypto.

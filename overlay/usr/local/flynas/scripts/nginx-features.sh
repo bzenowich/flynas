@@ -8,11 +8,12 @@
 #                            removed otherwise (h2dev's pkg openresty
 #                            rejects thread_pool). docs/drive.md §1.3.
 #   conf/tls-openssl.conf    TLS 1.3 suite order for OpenSSL builds (h2dev's
-#                            pkg openresty, OpenSSL 3): ssl_conf_command
-#                            Ciphersuites. LibreSSL (the Pi, base system)
-#                            takes the TLS 1.3 names in ssl_ciphers instead
-#                            and has no SSL_CONF API, so nginx would refuse
-#                            ssl_conf_command there; removed otherwise.
+#                            pkg openresty, OpenSSL 3; the Pi's runtime,
+#                            static OpenSSL 3.5): ssl_conf_command
+#                            Ciphersuites. LibreSSL (a SSL_LIB=libressl Pi
+#                            runtime) takes the TLS 1.3 names in ssl_ciphers
+#                            instead and has no SSL_CONF API, so nginx would
+#                            refuse ssl_conf_command there; removed otherwise.
 #   conf/drive.conf          created only if missing: the Drive root and
 #                            io = thread | inline to match the build. An
 #                            existing file (e.g. root moved to a data

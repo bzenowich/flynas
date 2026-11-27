@@ -9,7 +9,15 @@
 # + lld against tools/sysroot) and installed on the Pi by
 #     FLYNAS_RUNTIME=/path/flynas-runtime-aarch64.tgz sh install.sh
 # Versions match h2dev's packages (openresty 1.25.3.1, sqlite 3.46.1,
-# argon2 20190702); nginx links the base system's private LibreSSL.
+# argon2 20190702).
+#
+# TLS: nginx links a private static OpenSSL 3.5 LTS (SSL_LIB=openssl, the
+# default) built with its arm64 assembly (NEON ChaCha20, Poly1305, vpaes/
+# bsaes AES, SHA, Montgomery and P-256; GHASH stays C without PMULL); the
+# base system's LibreSSL is built -DOPENSSL_NO_ASM on arm64.
+# SSL_LIB=libressl links the base private LibreSSL as before. The static
+# `openssl` 3.5 binary ships as /usr/local/bin/openssl3 (speed, s_client);
+# /usr/bin/openssl stays LibreSSL. docs/drive.md §6.
 #
 # nginx's configure runs its test programs, so a reachable Pi is needed
 # for that step: PI_SSH (default: the tools/pisd key, root@$PI_HOST).
@@ -18,7 +26,8 @@
 # built too, into /usr/local/sbin/dnsmasq. `ONLY=dnsmasq bin/arm-flynas-runtime`
 # rebuilds just dnsmasq into an existing WORK/rt and repacks the tarball
 # (ONLY=helper does the same for flynas-helper + flcrypt, ONLY=blake3 for
-# Drive's libblake3.so).
+# Drive's libblake3.so, ONLY=nginx for OpenSSL + nginx against the
+# existing WORK/stage).
 #
 # Patches (all small, all applied here):
 #  - LuaJIT Makefile: DragonFly as a cross target (LUAJIT_OS_BSD).
@@ -32,6 +41,13 @@
 #  - ngx_lua: LibreSSL defines SSL_ERROR_WANT_CLIENT_HELLO_CB but has no
 #    SSL_client_hello_* API; treat it as absent.
 #  - nginx: -DOPENSSL_NO_ENGINE (LibreSSL 3.6 ships no engine.h).
+#  - OpenSSL crypto/armcap.c: on DragonFly arm64 start from NEON only
+#    instead of SIGILL-probing the crypto extensions (no AT_HWCAP, no EL0
+#    ID-register emulation; every probe that faults logs a line on the
+#    console with machdep.trap_verbose=1, 11 per process start). NEON is
+#    architectural in the arm64 ABI; the Pi 4's A72 has no AES/PMULL/SHA.
+#    A CPU that has them: OPENSSL_armcap=0x3d (NEON|AES|SHA1|SHA256|PMULL)
+#    in nginx's environment, or AT_HWCAP in the kernel.
 #
 # JIT note: LuaJIT flushes the icache from user mode (__clear_cache reads
 # CTR_EL0, then DC CVAU / IC IVAU), so the kernel must set SCTLR_EL1.UCT
@@ -78,6 +94,47 @@ fetch https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.43/pcre2-
 fetch https://thekelleys.org.uk/dnsmasq/dnsmasq-2.91.tar.xz \
     dnsmasq-2.91.tar.xz \
     f622682848b33677adb2b6ad08264618a2ae0a01da486a93fd8cd91186b3d153
+OSSL=openssl-3.5.9
+SSL_LIB=${SSL_LIB:-openssl}
+[ $SSL_LIB = openssl ] && fetch \
+    https://github.com/openssl/openssl/releases/download/$OSSL/$OSSL.tar.gz \
+    $OSSL.tar.gz 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+
+# OpenSSL 3.5 LTS (supported to 2030-04; 3.0 LTS ended 2026-09), static,
+# into $ST/ossl. Stock BSD-aarch64 target: perlasm linux64 (ELF), all the
+# aarch64 asm modules. no-async: no makecontext in our libc. no-engine,
+# no-module (providers built in), no-devcryptoeng: nothing to load.
+build_openssl() {
+    step openssl
+    rm -rf "$B/$OSSL" "$ST/ossl"
+    tar -xzf "$SRC/$OSSL.tar.gz" -C "$B"
+    python3 - "$B/$OSSL/crypto/armcap.c" <<'EOF'
+import sys
+p = sys.argv[1]; s = open(p).read()
+a = '''        OPENSSL_armcap_P = (unsigned int)strtoul(e, NULL, 0);
+        return;
+    }
+'''
+assert s.count(a) == 1
+s = s.replace(a, a + '''
+#if defined(__DragonFly__) && defined(__aarch64__)
+    /* No AT_HWCAP and no EL0 ID-register emulation; SIGILL probes work
+     * but each one logs a trap on the console.  NEON is architectural. */
+    OPENSSL_armcap_P = ARMV7_NEON;
+    return;
+#endif
+''')
+open(p, 'w').write(s)
+EOF
+    (cd "$B/$OSSL" &&
+        ./Configure BSD-aarch64 CC="$CC" AR=llvm-ar-18 RANLIB=llvm-ranlib-18 \
+            --prefix=/usr/local --openssldir=/etc/ssl --libdir=lib \
+            no-shared no-tests no-docs no-async no-engine no-module \
+            no-devcryptoeng no-legacy no-ssl3 no-comp > ../openssl.log 2>&1 &&
+        make $J >> ../openssl.log 2>&1 &&
+        make install_sw DESTDIR="$ST/ossl" >> ../openssl.log 2>&1)
+    cp "$ST/ossl/usr/local/bin/openssl" "$ST/openssl3"
+}
 
 # dnsmasq: plain make, no configure. config.h picks HAVE_BSD_NETWORK for
 # __DragonFly__; DNSSEC (nettle), IDN, ipset (pf tables) and inotify are
@@ -93,6 +150,99 @@ build_dnsmasq() {
     mkdir -p "$RT/usr/local/sbin"
     cp "$B/dnsmasq-2.91/src/dnsmasq" "$RT/usr/local/sbin/dnsmasq"
     llvm-strip-18 --strip-unneeded "$RT/usr/local/sbin/dnsmasq"
+}
+
+# nginx (OpenResty bundle in $OR) against $ST's LuaJIT and the TLS library.
+build_nginx() {
+[ $SSL_LIB = openssl ] && build_openssl
+step nginx
+python3 - "$OR/ngx_lua-0.10.26/src/ngx_http_lua_ssl_client_helloby.c" <<'EOF'
+import sys
+p = sys.argv[1]; s = open(p).read()
+a = '#if (NGX_HTTP_SSL)\n'
+s = s.replace(a, a + '\n/* LibreSSL defines the error code but has no client-hello API. */\n'
+    '#ifdef LIBRESSL_VERSION_NUMBER\n#undef SSL_ERROR_WANT_CLIENT_HELLO_CB\n#endif\n', 1)
+open(p, 'w').write(s)
+EOF
+# nginx kqueue: register the EVFILT_USER notify event with its udata at
+# EV_ADD. nginx sets udata only on the later NOTE_TRIGGER kevent, and
+# DragonFly (unlike FreeBSD/macOS) does not update udata when it modifies an
+# EVFILT_USER knote (kern_event.c, user_filtops branch), so the event came
+# back with udata NULL: every thread-pool completion (ngx.run_worker_thread,
+# aio threads) crashed the worker (SIGSEGV in ngx_kqueue_process_events).
+python3 - "$OR/nginx-1.25.3/src/event/modules/ngx_kqueue_module.c" <<'EOF'
+import sys
+p = sys.argv[1]; s = open(p).read()
+a = '    notify_kev.flags = EV_ADD|EV_CLEAR;\n    notify_kev.fflags = 0;\n    notify_kev.udata = 0;\n'
+assert s.count(a) == 1
+s = s.replace(a, '    notify_kev.flags = EV_ADD|EV_CLEAR;\n    notify_kev.fflags = 0;\n'
+    '    /* DragonFly keeps the EV_ADD udata on NOTE_TRIGGER */\n'
+    '    notify_kev.udata = NGX_KQUEUE_UDATA_T ((uintptr_t) &notify_event);\n')
+open(p, 'w').write(s)
+EOF
+# configure runs its probes on the Pi: the binary goes over ssh, its
+# stdout and exit status come back.
+# (root's shell on the Pi is csh, hence the uploaded sh script)
+printf '%s\n' 'n=/tmp/ngxt.$$; cat > $n; chmod 755 $n; $n; r=$?; rm -f $n; exit $r' |
+    $PI_SSH 'cat > /var/tmp/ngxrun.sh'
+cat > "$WORK/ngxrun" <<EOF
+#!/bin/sh
+exec $PI_SSH 'sh /var/tmp/ngxrun.sh' < "\$1"
+EOF
+chmod 755 "$WORK/ngxrun"
+cd "$OR/nginx-1.25.3"
+R=$WORK/ngxrun python3 - <<'EOF'
+import os
+R = os.environ['R']
+def sub(p, pairs):
+    s = open(p).read()
+    for a, b in pairs:
+        assert a in s, (p, a)
+        s = s.replace(a, b)
+    open(p, 'w').write(s)
+sub('auto/feature', [('/bin/sh -c $NGX_AUTOTEST', R + ' $NGX_AUTOTEST'),
+                     ('`$NGX_AUTOTEST`', '`' + R + ' $NGX_AUTOTEST`')])
+sub('auto/types/sizeof', [('ngx_size=`$NGX_AUTOTEST`', 'ngx_size=`' + R + ' $NGX_AUTOTEST`')])
+sub('auto/endianness', [('    if $NGX_AUTOTEST >/dev/null', '    if ' + R + ' $NGX_AUTOTEST >/dev/null')])
+EOF
+if [ $SSL_LIB = openssl ]; then
+    # static libssl.a/libcrypto.a: -lssl -lcrypto find only those there
+    SSL_CC="-I$ST/ossl/usr/local/include"
+    SSL_LD="-L$ST/ossl/usr/local/lib"
+    RPATH=/usr/local/lib
+else
+    mkdir -p "$WORK/linklib"
+    ln -sf "$SYS/usr/lib/priv/libprivate_ssl.so" "$WORK/linklib/libssl.so"
+    ln -sf "$SYS/usr/lib/priv/libprivate_crypto.so" "$WORK/linklib/libcrypto.so"
+    SSL_CC="-I$SYS/usr/include/priv"
+    SSL_LD="-L$WORK/linklib -L$SYS/usr/lib/priv"
+    RPATH=/usr/local/lib:/usr/lib/priv
+fi
+LUAJIT_INC=$ST/usr/local/include/luajit-2.1 LUAJIT_LIB=$ST/usr/local/lib \
+./configure --crossbuild=DragonFly::aarch64 --with-cc="$CC" \
+    --prefix=/usr/local/nginx --user=www --group=www \
+    --with-cc-opt="-O2 $SSL_CC -I$ST/usr/local/include -DNGX_LUA_ABORT_AT_PANIC -DOPENSSL_NO_ENGINE" \
+    --with-ld-opt="$SSL_LD -L$ST/usr/local/lib -Wl,-rpath,$RPATH" \
+    --with-http_ssl_module --with-http_v2_module --with-http_auth_request_module \
+    --with-threads --without-http_ssi_module --without-http_userid_module \
+    --without-http_uwsgi_module --without-http_scgi_module \
+    --without-http_memcached_module --without-mail_pop3_module \
+    --without-mail_imap_module --without-mail_smtp_module \
+    --add-module=../ngx_devel_kit-0.3.3 --add-module=../ngx_lua-0.10.26 \
+    > ../../../nginx.log 2>&1
+make $J >> ../../../nginx.log 2>&1
+make install DESTDIR="$ST" >> ../../../nginx.log 2>&1
+}
+
+install_nginx() {	# nginx (+ openssl3) from $ST into the runtime tree
+    mkdir -p "$RT/usr/local/nginx/sbin" "$RT/usr/local/bin"
+    cp "$ST/usr/local/nginx/sbin/nginx" "$RT/usr/local/nginx/sbin/"
+    llvm-strip-18 --strip-unneeded "$RT/usr/local/nginx/sbin/nginx"
+    rm -f "$RT/usr/local/bin/openssl3"
+    if [ $SSL_LIB = openssl ]; then
+        cp "$ST/openssl3" "$RT/usr/local/bin/openssl3"
+        llvm-strip-18 --strip-unneeded "$RT/usr/local/bin/openssl3"
+    fi
 }
 
 build_helper() {
@@ -123,7 +273,14 @@ if [ -n "${ONLY:-}" ]; then	# ONLY="dnsmasq helper": refresh those in WORK/rt
         dnsmasq) build_dnsmasq ;;
         helper) build_helper ;;
         blake3) build_blake3 ;;
-        *) echo "ONLY: unknown step $o (dnsmasq, helper, blake3)" >&2; exit 1 ;;
+        nginx)	# fresh OpenResty tree, LuaJIT + lualib from the last full build
+            [ -f "$ST/usr/local/lib/libluajit-5.1.a" ] || { echo "no $ST" >&2; exit 1; }
+            rm -rf "$B/openresty-1.25.3.1"
+            tar -xzf "$SRC/openresty-1.25.3.1.tar.gz" -C "$B"
+            OR=$B/openresty-1.25.3.1/bundle
+            build_nginx
+            install_nginx ;;
+        *) echo "ONLY: unknown step $o (dnsmasq, helper, blake3, nginx)" >&2; exit 1 ;;
         esac
     done
     pack
@@ -203,73 +360,7 @@ for d in "$OR"/lua-resty-*/ "$OR"/lua-tablepool-*/; do
     [ -d "$d/lib" ] && cp -R "$d/lib/." "$LL/"
 done
 
-step nginx
-python3 - "$OR/ngx_lua-0.10.26/src/ngx_http_lua_ssl_client_helloby.c" <<'EOF'
-import sys
-p = sys.argv[1]; s = open(p).read()
-a = '#if (NGX_HTTP_SSL)\n'
-s = s.replace(a, a + '\n/* LibreSSL defines the error code but has no client-hello API. */\n'
-    '#ifdef LIBRESSL_VERSION_NUMBER\n#undef SSL_ERROR_WANT_CLIENT_HELLO_CB\n#endif\n', 1)
-open(p, 'w').write(s)
-EOF
-# nginx kqueue: register the EVFILT_USER notify event with its udata at
-# EV_ADD. nginx sets udata only on the later NOTE_TRIGGER kevent, and
-# DragonFly (unlike FreeBSD/macOS) does not update udata when it modifies an
-# EVFILT_USER knote (kern_event.c, user_filtops branch), so the event came
-# back with udata NULL: every thread-pool completion (ngx.run_worker_thread,
-# aio threads) crashed the worker (SIGSEGV in ngx_kqueue_process_events).
-python3 - "$OR/nginx-1.25.3/src/event/modules/ngx_kqueue_module.c" <<'EOF'
-import sys
-p = sys.argv[1]; s = open(p).read()
-a = '    notify_kev.flags = EV_ADD|EV_CLEAR;\n    notify_kev.fflags = 0;\n    notify_kev.udata = 0;\n'
-assert s.count(a) == 1
-s = s.replace(a, '    notify_kev.flags = EV_ADD|EV_CLEAR;\n    notify_kev.fflags = 0;\n'
-    '    /* DragonFly keeps the EV_ADD udata on NOTE_TRIGGER */\n'
-    '    notify_kev.udata = NGX_KQUEUE_UDATA_T ((uintptr_t) &notify_event);\n')
-open(p, 'w').write(s)
-EOF
-# configure runs its probes on the Pi: the binary goes over ssh, its
-# stdout and exit status come back.
-# (root's shell on the Pi is csh, hence the uploaded sh script)
-printf '%s\n' 'n=/tmp/ngxt.$$; cat > $n; chmod 755 $n; $n; r=$?; rm -f $n; exit $r' |
-    $PI_SSH 'cat > /var/tmp/ngxrun.sh'
-cat > "$WORK/ngxrun" <<EOF
-#!/bin/sh
-exec $PI_SSH 'sh /var/tmp/ngxrun.sh' < "\$1"
-EOF
-chmod 755 "$WORK/ngxrun"
-cd "$OR/nginx-1.25.3"
-R=$WORK/ngxrun python3 - <<'EOF'
-import os
-R = os.environ['R']
-def sub(p, pairs):
-    s = open(p).read()
-    for a, b in pairs:
-        assert a in s, (p, a)
-        s = s.replace(a, b)
-    open(p, 'w').write(s)
-sub('auto/feature', [('/bin/sh -c $NGX_AUTOTEST', R + ' $NGX_AUTOTEST'),
-                     ('`$NGX_AUTOTEST`', '`' + R + ' $NGX_AUTOTEST`')])
-sub('auto/types/sizeof', [('ngx_size=`$NGX_AUTOTEST`', 'ngx_size=`' + R + ' $NGX_AUTOTEST`')])
-sub('auto/endianness', [('    if $NGX_AUTOTEST >/dev/null', '    if ' + R + ' $NGX_AUTOTEST >/dev/null')])
-EOF
-mkdir -p "$WORK/linklib"
-ln -sf "$SYS/usr/lib/priv/libprivate_ssl.so" "$WORK/linklib/libssl.so"
-ln -sf "$SYS/usr/lib/priv/libprivate_crypto.so" "$WORK/linklib/libcrypto.so"
-LUAJIT_INC=$ST/usr/local/include/luajit-2.1 LUAJIT_LIB=$ST/usr/local/lib \
-./configure --crossbuild=DragonFly::aarch64 --with-cc="$CC" \
-    --prefix=/usr/local/nginx --user=www --group=www \
-    --with-cc-opt="-O2 -I$ST/usr/local/include -I$SYS/usr/include/priv -DNGX_LUA_ABORT_AT_PANIC -DOPENSSL_NO_ENGINE" \
-    --with-ld-opt="-L$ST/usr/local/lib -L$WORK/linklib -L$SYS/usr/lib/priv -Wl,-rpath,/usr/local/lib:/usr/lib/priv" \
-    --with-http_ssl_module --with-http_v2_module --with-http_auth_request_module \
-    --with-threads --without-http_ssi_module --without-http_userid_module \
-    --without-http_uwsgi_module --without-http_scgi_module \
-    --without-http_memcached_module --without-mail_pop3_module \
-    --without-mail_imap_module --without-mail_smtp_module \
-    --add-module=../ngx_devel_kit-0.3.3 --add-module=../ngx_lua-0.10.26 \
-    > ../../../nginx.log 2>&1
-make $J >> ../../../nginx.log 2>&1
-make install DESTDIR="$ST" >> ../../../nginx.log 2>&1
+build_nginx
 
 build_helper
 
@@ -277,7 +368,7 @@ step "runtime tree"
 mkdir -p "$RT/usr/local/nginx/sbin" "$RT/usr/local/nginx/conf" \
     "$RT/usr/local/nginx/logs" "$RT/usr/local/bin" "$RT/usr/local/lib" \
     "$RT/usr/local/libdata/ldconfig"
-cp "$ST/usr/local/nginx/sbin/nginx" "$RT/usr/local/nginx/sbin/"
+install_nginx
 cp "$ST/usr/local/nginx/conf/mime.types" "$RT/usr/local/nginx/conf/"
 ln -s /usr/local/nginx/sbin/nginx "$RT/usr/local/bin/openresty"
 cp -P "$ST/usr/local/bin/sqlite3" "$ST/usr/local/bin/luajit" \
