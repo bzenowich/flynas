@@ -846,7 +846,11 @@ any app work. If cloud-init fights on Alpine, fall back per the caveat above.
 6. **Wire install orchestration. DONE (verified h2dev 2026-06-30).**
    `apps.install` now: creates the disk as a **COW qcow2 overlay** of the cached
    Alpine base (`BASE_IMAGE`); auto-creates a **port-forward** (`host_port =
-   20000+vm.id → guest app port`) so the app is LAN-reachable; and mints/stashes
+   20000+vm.id → guest app port`) so the app is LAN-reachable (plus one per
+   guest port in `app_templates.extra_ports`: the k-th gets `20000 + 1000*k +
+   vm.id`, recipe placeholder `{{HOST_PORT_<guest port>}}`; Seafile uses it to
+   send browsers straight to its fileserver on 21000+id, added 2026-11-27;
+   ids ≥ 1000 get no extra forward); and mints/stashes
    the OIDC client with a **browser-facing** `redirect_uri` (`http://<external
    host>:<host_port><path>`, external host from `config.external_url` or the
    admin's request Host). It does **not** boot the VM. On the **first Start**

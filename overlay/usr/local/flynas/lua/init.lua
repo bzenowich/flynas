@@ -126,6 +126,21 @@ for name, path in pairs(OIDC_REDIRECTS) do
         "WHERE name = ?", path, name)
 end
 
+-- Guest ports an app needs reachable from the LAN besides monitor_port,
+-- comma-separated, in order. install forwards the k-th one from host port
+-- vmnet.extra_host_port(vm.id, k) = 20000 + 1000*k + vm.id, and the recipe
+-- sees that port as {{HOST_PORT_<guest port>}}. NULL = none.
+migrate_column("app_templates", "extra_ports", "TEXT")
+local EXTRA_PORTS = {
+    -- Go fileserver: browsers upload and download straight from it, not
+    -- through Seahub's nginx (the recipe points FILE_SERVER_ROOT at it).
+    Seafile = "8082",
+}
+for name, ports in pairs(EXTRA_PORTS) do
+    conn:query("UPDATE app_templates SET extra_ports = ? WHERE name = ?",
+        ports, name)
+end
+
 -- §2.11 step 4: per-app cloud-init recipe (the guest user-data template,
 -- {{KEY}} placeholders filled at first Start). Recipes live as files in
 -- lua/recipes/<file>.yaml so each app's is reviewable on its own and the

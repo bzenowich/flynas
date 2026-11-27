@@ -47,6 +47,14 @@ function _M.render_user_data(conn, vm, tpl)
         -- admin's browser request, so this is the host that browser used.
         AUTHORIZE_URL = oidc.authorize_base(conn) .. "/authorize",
     }
+    -- {{HOST_PORT_<guest port>}}: the LAN-facing host port forwarded to
+    -- each of the template's extra_ports (see install), for links the app
+    -- hands to browsers. Unset when there is no forward; render then fails.
+    for _, f in ipairs(conn:query(
+            "SELECT host_port, guest_port FROM port_forwards " ..
+            "WHERE vm_id = ? AND proto = 'tcp'", vm.id) or {}) do
+        vars["HOST_PORT_" .. f.guest_port] = tostring(f.host_port)
+    end
     local ud, err = cloudinit.render(tpl.cloud_init, vars)
     if not ud then return nil, err end
     -- FlyNAS admins' SSH keys, for the guest's default user (diagnosis:
@@ -183,13 +191,26 @@ function _M.install(id, body)
     -- (deterministic, avoids collisions) → guest's published app port. The
     -- browser-facing base (external host + host_port) drives the OIDC
     -- redirect_uri / Forgejo ROOT_URL below. §2.11 #6.
+    -- Extra guest ports the template asks for (app_templates.extra_ports)
+    -- get 20000 + 1000*k + id; see vmnet.extra_host_port.
     local app_base
     if ip then
-        local host_port = 20000 + vm.id
+        local host_port = vmnet.app_host_port(vm.id)
         local guest_port = tpl.monitor_port or 80
         conn:query(
             "INSERT INTO port_forwards (vm_id, proto, host_port, guest_port) " ..
             "VALUES (?, 'tcp', ?, ?)", vm.id, host_port, guest_port)
+        for k, gp in ipairs(vmnet.extra_ports(tpl)) do
+            local hp = vmnet.extra_host_port(vm.id, k)
+            if hp then
+                conn:query(
+                    "INSERT INTO port_forwards (vm_id, proto, host_port, guest_port) " ..
+                    "VALUES (?, 'tcp', ?, ?)", vm.id, hp, gp)
+            else
+                ngx.log(ngx.ERR, "app install: no host port for extra guest port ",
+                    gp, " of vm ", vm.id)
+            end
+        end
         app_base = string.format("http://%s:%d",
             oidc.external_host(conn), host_port)
         vm.url = app_base .. "/"

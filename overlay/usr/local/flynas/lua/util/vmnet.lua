@@ -34,6 +34,31 @@ function _M.vm_mac(id)
         math.floor(id / 65536) % 256, math.floor(id / 256) % 256, id % 256)
 end
 
+-- Host ports for an app VM's port-forwards. The app's main port is
+-- 20000 + id; the k-th of its template's extra_ports (k = 1, 2, ...) is
+-- 20000 + 1000*k + id. Ids below 1000 keep every VM's ports apart; for an
+-- id of 1000 or more this returns nil and the extra forward is skipped.
+function _M.app_host_port(id)
+    return 20000 + id
+end
+
+function _M.extra_host_port(id, k)
+    if id >= 1000 then return nil end
+    local p = 20000 + 1000 * k + id
+    if p > 65535 then return nil end
+    return p
+end
+
+-- A template's extra_ports column ("8082,9000") as a list of numbers.
+function _M.extra_ports(tpl)
+    local out = {}
+    for p in tostring(tpl.extra_ports or ""):gmatch("%d+") do
+        local n = tonumber(p)
+        if n >= 1 and n <= 65535 then out[#out + 1] = n end
+    end
+    return out
+end
+
 -- Rewrite dnsmasq's reservation file from current VMs, then SIGHUP.
 function _M.sync_dhcp(conn)
     local vms = conn:query(

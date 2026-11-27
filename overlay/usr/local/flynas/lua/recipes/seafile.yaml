@@ -37,9 +37,18 @@ write_files:
       fi
 
       log "installing docker"
-      # iptables: Docker's -p publishing (DNAT) needs it; minimal Alpine
-      # lacks it and the published port is silently unreachable.
-      apk add --no-cache docker docker-cli-compose iptables ip6tables openssl
+      apk add --no-cache docker docker-cli-compose openssl
+
+      # Host networking only (see compose.yml below): no docker0 bridge,
+      # veth pairs, DNAT, docker-proxy or iptables rules, so no conntrack
+      # either. With browsers going straight to the fileserver (below) this
+      # took the Pi from 47.7 to 53.7 MB/s on 32 MB files and 34.1 to 37.9
+      # mixed (dfly/tools/seafbench). MariaDB and Redis bind 127.0.0.1, so
+      # nothing in the guest is reachable but nginx (:80), the fileserver
+      # (:8082) and sshd.
+      mkdir -p /etc/docker
+      printf '{ "bridge": "none", "iptables": false, "ip6tables": false }\n' \
+        > /etc/docker/daemon.json
 
       log "starting cgroups + docker"
       rc-update add cgroups boot
@@ -59,6 +68,12 @@ write_files:
       # from it, so it must be what the browser uses, not the guest IP.
       ROOT='{{ROOT_URL}}'
       HOST=${ROOT#*://}; HOST=${HOST%/}
+      # Browsers upload to and download from the Go fileserver directly, on
+      # its own FlyNAS port-forward (app_templates.extra_ports, host port
+      # 20000 + 1000 + vm id -> guest 8082), not through nginx's /seafhttp.
+      # nginx stays for Seahub and for sync clients, which use /seafhttp.
+      PROTO=${ROOT%%://*}
+      FSROOT="$PROTO://${HOST%:*}:{{HOST_PORT_8082}}"
       D=/opt/seafile; mkdir -p $D; cd $D
 
       if [ ! -f .env ]; then
@@ -68,7 +83,6 @@ write_files:
         umask 077
         cat > .env <<EOF
       SEAFILE_SERVER_HOSTNAME=$HOST
-      SEAFILE_SERVER_PROTOCOL=http
       TIME_ZONE=Etc/UTC
       JWT_PRIVATE_KEY=$(rnd 24)
       SEAFILE_MYSQL_DB_PASSWORD=$(rnd 16)
@@ -90,6 +104,8 @@ write_files:
           image: mariadb:10.11
           container_name: seafile-mysql
           restart: unless-stopped
+          network_mode: host
+          command: ["--bind-address=127.0.0.1"]
           environment:
             - MYSQL_ROOT_PASSWORD=${INIT_SEAFILE_MYSQL_ROOT_PASSWORD}
             - MYSQL_LOG_CONSOLE=true
@@ -106,19 +122,21 @@ write_files:
           image: redis:7-alpine
           container_name: seafile-redis
           restart: unless-stopped
-          command: ["sh", "-c", "redis-server --requirepass \"$$REDIS_PASSWORD\""]
+          network_mode: host
+          command: ["sh", "-c", "redis-server --bind 127.0.0.1 --requirepass \"$$REDIS_PASSWORD\""]
           environment:
             - REDIS_PASSWORD=${REDIS_PASSWORD}
         seafile:
           image: seafileltd/seafile-mc:13.0-latest
           container_name: seafile
           restart: unless-stopped
-          ports:
-            - "80:80"
+          # nginx :80 (Seahub, /seafhttp), fileserver 0.0.0.0:8082; gunicorn
+          # and seafevents listen on 127.0.0.1 only.
+          network_mode: host
           volumes:
             - /opt/seafile-data:/shared
           environment:
-            - SEAFILE_MYSQL_DB_HOST=db
+            - SEAFILE_MYSQL_DB_HOST=127.0.0.1
             - SEAFILE_MYSQL_DB_PORT=3306
             - SEAFILE_MYSQL_DB_USER=seafile
             - SEAFILE_MYSQL_DB_PASSWORD=${SEAFILE_MYSQL_DB_PASSWORD}
@@ -129,15 +147,18 @@ write_files:
             - TIME_ZONE=${TIME_ZONE}
             - INIT_SEAFILE_ADMIN_EMAIL=${INIT_SEAFILE_ADMIN_EMAIL}
             - INIT_SEAFILE_ADMIN_PASSWORD=${INIT_SEAFILE_ADMIN_PASSWORD}
+            # No SEAFILE_SERVER_PROTOCOL: with it, Seahub's settings.py
+            # derives SERVICE_URL and FILE_SERVER_ROOT (<host>/seafhttp)
+            # after seahub_settings.py and overrides both; the recipe sets
+            # them there instead. The protocol defaults to http.
             - SEAFILE_SERVER_HOSTNAME=${SEAFILE_SERVER_HOSTNAME}
-            - SEAFILE_SERVER_PROTOCOL=${SEAFILE_SERVER_PROTOCOL}
             - SITE_ROOT=/
             - NON_ROOT=false
             - JWT_PRIVATE_KEY=${JWT_PRIVATE_KEY}
             - ENABLE_GO_FILESERVER=true
             - ENABLE_SEADOC=false
             - CACHE_PROVIDER=redis
-            - REDIS_HOST=redis
+            - REDIS_HOST=127.0.0.1
             - REDIS_PORT=6379
             - REDIS_PASSWORD=${REDIS_PASSWORD}
             - ENABLE_NOTIFICATION_SERVER=false
@@ -224,6 +245,15 @@ write_files:
           'name': (False, 'name'),
           'email': (False, 'contact_email'),
       }
+      EOF
+        cat >> $S <<EOF
+
+      # --- FlyNAS URLs (written by the FlyNAS recipe) ---
+      # Seahub's pages on nginx; upload and download links straight to the
+      # fileserver's own port-forward. The fileserver answers the browser's
+      # cross-origin preflight itself (Access-Control-Allow-Origin: *).
+      SERVICE_URL = '${ROOT%/}'
+      FILE_SERVER_ROOT = '$FSROOT'
       EOF
         cat >> $S <<'EOF'
 
