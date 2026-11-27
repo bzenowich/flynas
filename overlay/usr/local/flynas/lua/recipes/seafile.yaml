@@ -240,6 +240,23 @@ write_files:
         log "seahub after OAuth config: $(ping_ok && echo up || echo NOT up)"
       fi
 
+      # Store Seahub's runtime settings (django-constance) in its table.
+      # A setting with no row is a Redis miss plus a SQL query on every
+      # read (~20 queries/s under load); with a row it is one Redis read.
+      # Values are what Seahub uses now. From here on these 27 settings
+      # are changed in System Admin > Settings, not seahub_settings.py.
+      if docker exec seafile sh -c 'cd /opt/seafile/seafile-server-latest &&
+          ./seahub.sh python-env python3 seahub/manage.py shell -c "
+      from constance import config, settings as cs
+      for k in cs.CONFIG:
+          setattr(config, k, getattr(config, k))
+      print(len(cs.CONFIG))
+      "' > /tmp/constance.out 2>&1; then
+        log "seahub settings stored: $(grep -E '^[0-9]+$' /tmp/constance.out) keys"
+      else
+        log "seahub settings NOT stored: $(tail -1 /tmp/constance.out)"
+      fi
+
       log "provisioning DONE"
 runcmd:
   - [ sh, -c, "c=/dev/ttyS0; [ -c /dev/ttyAMA0 ] && c=/dev/ttyAMA0; /root/provision-app.sh > $c 2>&1 || echo '===FLYNAS-APP: provision-app.sh errored' > $c" ]
