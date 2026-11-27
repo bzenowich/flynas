@@ -1,0 +1,12 @@
+# vmexpect.py script for run-vm.sh
+expect login:
+send root\r
+expect ~ #
+send exec /bin/sh\r
+expect #
+send dmesg | grep -E 'UNMAP|TRIM|^da[0-9]+:.*MB'\r
+expect #
+send BLKPAT_CHUNK=64k MIN_DISKS=2 sh /root/kerntest/vmtest.sh 2>&1 | tee /root/vmtest.out\r
+expect VMTEST PASS
+send shutdown -p now\r
+expect Uptime:
