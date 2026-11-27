@@ -2430,6 +2430,44 @@ Still to do:
   bouncing. That would mean pointing xHCI rings into the outbound window
   at boot, with a likely boot loop.
 
+**Progress 9b (2026-11-27): SCSI UNMAP, kqueue udata, Pi kernel #17
+promoted.** Fork commits `c952526878` (da UNMAP), `8bc57d29ed` (kqueue),
+plus `device uas` in ARM64_VIRT; hammer2-raid6 `4c9d12b` (RAID6 discard);
+dfly `e3b1823`, `bcf2a2a`, `c02ee88` (tools/kerntest).
+
+- **da(4) UNMAP.** The probe reads READ CAPACITY(16) (LBPME) and VPD B0/B2
+  (max unmap LBA count, max descriptors, LBPU). Queued deletes are merged
+  into one UNMAP up to those limits, with one delete in flight per disk so
+  the UNMAP parameter list never overlaps a UAS write stream. The ATA TRIM
+  path is unchanged. New sysctls: `kern.cam.da.N.delete_method`,
+  `unmap_max_lba`, `unmap_max_desc`, `lbp_flags`, `delete_cmds`,
+  `delete_blocks`, `delete_errors`. A zero-length DAIOCTRIM is now a
+  capability query. The JMS578 bridges report 8388480 blocks and 63
+  descriptors per command.
+- **Pi s9 test** (`tools/kerntest/pis9test.sh`, da0s9/da2s9 only): PASS.
+  - Neighbours of the 64 MB and 4 KB deletes are intact, and the deleted
+    ranges read back as zeros.
+  - 30 deletes raced 2 × 512 MB writes with no data errors.
+  - BX500 da0s9 writes: 190 MB/s fresh, 65-69 MB/s rewriting a full disk,
+    190 MB/s again after a 16 GB delete (0.8 s).
+  - 0 UAS resets, 0 delete errors.
+  - QEMU usb-uas run (max_unmap 128 blocks, 2688 commands): also PASS.
+- **kqueue:** EV_ADD on an existing EVFILT_USER knote now updates udata,
+  as FreeBSD does. `tools/kerntest/kqudata.c` fails on #15 and passes on
+  #17. The x86_64 `quickkernel` build in h2dev succeeded (boottest not
+  run). The nginx workaround stays.
+- **hammer2 RAID6 discard** (`vfs.hammer2.discard`, default off; design in
+  hammer2-raid6 oct-review §13). On a scratch s9 array, 12288 freed rows
+  became 48 UNMAPs per member. Data verified, and scrub was clean.
+- **RAID6 suite on #17** (da0s1-da3s1): **647 pass, 0 fail**, against
+  645/2 on #15 (X4b's two ENOSPC failures did not recur). N 1793 s,
+  X 1379 s, about 1.4 h in all.
+  - Before the run, `@VBLK` was backed up to /vm (rsync, checksum
+    verified).
+  - After it, `@VBLK` was recreated with the same label and restored.
+  - #17 is now `kernel8-good.img`. The old good image (Nov 24) is
+    `kernel8-good-1.img`, and #15 is `kernel8-prev.img`.
+
 ### Effort summary
 
 | Phase | Weeks |
