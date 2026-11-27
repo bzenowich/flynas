@@ -1565,6 +1565,7 @@ static int do_vmstart(char *argv[])
 #if defined(__aarch64__)
     char efivars[600], codebuf[700], varsbuf[700], cdbuf[600];
     int use_nvmm;
+    int knet = 0;   /* in-kernel virtio-net */
 #endif
     int have_seed;
     struct stat st;
@@ -1638,9 +1639,19 @@ static int do_vmstart(char *argv[])
      * the image stops growing with deleted data (the app recipes run
      * fstrim weekly).  On a raw image QEMU cannot punch holes on
      * DragonFly and drops the request, which is harmless. */
+#if defined(__aarch64__)
+    /* An explicit device with a bootindex: the UEFI boot order then names
+     * the disk (fw_cfg), whatever NICs come and go. With none, a VM whose
+     * QEMU NIC went away (the in-kernel one below) stopped at the EFI
+     * shell instead of booting its disk. The install CD keeps index 0. */
+    snprintf(drivebuf, sizeof(drivebuf),
+        "file=%s,format=%s,if=none,id=hd0,discard=unmap", image,
+        is_qcow2(image) ? "qcow2" : "raw");
+#else
     snprintf(drivebuf, sizeof(drivebuf),
         "file=%s,format=%s,if=virtio,discard=unmap", image,
         is_qcow2(image) ? "qcow2" : "raw");
+#endif
 
     /* Auto-attach a NoCloud seed if one was built for this VM (cloud-init
      * reads the "cidata" label off this 2nd virtio disk on first boot). */
@@ -1657,6 +1668,23 @@ static int do_vmstart(char *argv[])
     else
         snprintf(devbuf, sizeof(devbuf),
             "virtio-net-pci,netdev=net0,rx_queue_size=1024,mac=%s", mac);
+#if defined(__aarch64__)
+    /* Under nvmm, the kernel's own virtio-net (nvmm_aarch64_vio.c) on the
+     * tap when the loaded nvmm.ko has it: frames go between the guest's
+     * rings and the tap in the vCPU thread, with checksum offload and TSO,
+     * instead of through QEMU's userspace device (docs/hypervisor.md
+     * §3.7). The guest sees a virtio-mmio NIC instead of a PCI one. */
+    {
+        u_long vio;
+        size_t vl = sizeof(vio);
+
+        knet = use_nvmm && strcmp(mac, "-") != 0 &&
+            sysctlbyname("debug.nvmm_vio.notify", &vio, &vl, NULL, 0) == 0;
+    }
+    if (knet)
+        snprintf(devbuf, sizeof(devbuf),
+            "nvmm-vdev,id=vn0,dev=net,ifname=%s,mac=%s,slot=31", tap, mac);
+#endif
     snprintf(qmpbuf, sizeof(qmpbuf), "unix:%s,server,nowait", sock);
     /* Serial is a socket chardev (unchanged socket path — the WebSocket
      * console in vms.lua still connects to <serial>) that ALSO tees the
@@ -1695,13 +1723,23 @@ static int do_vmstart(char *argv[])
     a[n++] = "-m"; a[n++] = (char *)ram;
     a[n++] = "-smp"; a[n++] = (char *)cpus;
     a[n++] = "-drive"; a[n++] = drivebuf;
+#if defined(__aarch64__)
+    a[n++] = "-device"; a[n++] = "virtio-blk-pci,drive=hd0,bootindex=1";
+#endif
     if (have_seed) {
         snprintf(seeddrivebuf, sizeof(seeddrivebuf),
             "file=%s,format=raw,if=virtio", seedpath);
         a[n++] = "-drive"; a[n++] = seeddrivebuf;
     }
-    a[n++] = "-netdev"; a[n++] = netbuf;
-    a[n++] = "-device"; a[n++] = devbuf;
+    if (knet) {
+        /* -nic none: with no -netdev, QEMU would add its default user-mode
+         * NIC, which becomes the guest's eth0 and takes its DHCP. */
+        a[n++] = "-object"; a[n++] = devbuf;
+        a[n++] = "-nic"; a[n++] = "none";
+    } else {
+        a[n++] = "-netdev"; a[n++] = netbuf;
+        a[n++] = "-device"; a[n++] = devbuf;
+    }
     if (strcmp(iso, "-") != 0) {
 #if defined(__aarch64__)
         /* virt has no IDE: the CD sits on virtio-scsi. bootindex=0 is

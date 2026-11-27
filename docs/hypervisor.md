@@ -388,7 +388,21 @@ wait.
   - TX copies guest frames into mbufs and calls `if_input` in the vCPU
     thread.
   - RX runs in the tap's `if_start`, copying into the guest's rx buffers.
-  - Features: MRG_RXBUF; no offloads yet.
+  - Features: MRG_RXBUF, CSUM, HOST_TSO4/6 (2026-11-27). A guest TSO
+    frame (up to 64 KB) is cut into MSS segments in `vnet_tso()`: the
+    headers are copied, the payload clusters shared by `m_copym()`, and
+    the IP and TCP checksums computed per segment. The host stack has no
+    software TSO for forwarded packets and genet has no TSO, so the
+    segmentation can't be deferred. `debug.nvmm_vio.net_offload=0` turns
+    it off for new devices. RX offloads (GUEST_CSUM/TSO) are not done.
+  - FlyNAS app VMs use it since 2026-11-27: the helper passes
+    `-object nvmm-vdev,dev=net` plus `-nic none` when `debug.nvmm_vio`
+    exists. Without `-nic none`, QEMU adds its default user-mode NIC,
+    which becomes eth0. The disk is an explicit `virtio-blk-pci` with
+    bootindex=1; without a bootindex the firmware fell to the EFI shell
+    once the QEMU NIC was gone. Seafile, 10 clients: 29 → 37 MB/s, guest
+    softirq 24 → 20% of the VM, ksoftirqd 40 → 24% of a vCPU, about 33
+    segments per TSO frame, 0 mismatches.
 - **blk:**
   - Backed by a regular file, typically a raw image on hammer2-raid6.
   - 8 kthreads per disk call `VOP_READ`/`VOP_WRITE` directly on DMAP
