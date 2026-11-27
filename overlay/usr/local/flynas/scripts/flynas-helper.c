@@ -17,6 +17,8 @@
 #include <pwd.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/param.h>
@@ -1565,8 +1567,8 @@ static int do_vmstart(char *argv[])
 #if defined(__aarch64__)
     char efivars[600], codebuf[700], varsbuf[700], cdbuf[600];
     int use_nvmm;
-    int knet = 0;   /* in-kernel virtio-net */
 #endif
+    int knet = 0;   /* in-kernel virtio-net (aarch64 nvmm only) */
     int have_seed;
     struct stat st;
 
@@ -1805,6 +1807,150 @@ static int do_vmstop(const char *name, const char *tap)
     unlink(sock);
     unlink(serial);
     unlink(pid);
+    return 0;
+}
+
+/* Send QMP commands to a VM's monitor socket: greeting, capabilities,
+ * then each of cmds[] (each waits for its reply line).  0 on success. */
+static int qmp_send(const char *sockpath, const char *const cmds[])
+{
+    struct sockaddr_un sun;
+    struct timeval tv = { 3, 0 };
+    char buf[4096];
+    int fd, i;
+
+    if (strlen(sockpath) >= sizeof(sun.sun_path))
+        return -1;
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    strlcpy(sun.sun_path, sockpath, sizeof(sun.sun_path));
+    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) != 0) {
+        close(fd);
+        return -1;
+    }
+    /* greeting, then one reply per command; a reply is a line, and
+     * QMP events (also lines) may come in between: read until the
+     * reply carries "return" or "error" */
+    if (read(fd, buf, sizeof(buf) - 1) <= 0) {
+        close(fd);
+        return -1;
+    }
+    const char *caps = "{\"execute\":\"qmp_capabilities\"}\r\n";
+    for (i = -1; i == -1 || cmds[i] != NULL; i++) {
+        const char *c = i < 0 ? caps : cmds[i];
+        if (write(fd, c, strlen(c)) != (ssize_t)strlen(c)) {
+            close(fd);
+            return -1;
+        }
+        for (int tries = 0; tries < 10; tries++) {
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            if (n <= 0) {
+                close(fd);
+                return -1;
+            }
+            buf[n] = '\0';
+            if (strstr(buf, "\"return\"") || strstr(buf, "\"error\""))
+                break;
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+/* vmshutdown <seconds>: power every running VM down cleanly — ACPI
+ * powerdown over QMP (a paused guest is resumed first, it cannot see
+ * the button otherwise), wait up to <seconds> for the QEMUs to exit,
+ * then SIGTERM/SIGKILL what is left.  For host shutdown (rc.d/flvms);
+ * vmstop alone is a power cut.  Leaves taps alone (the host is going
+ * down) and the DB too (vm_autostart.lua corrects it at the next boot). */
+#define MAX_SHUTDOWN_VMS 64
+static int do_vmshutdown(const char *secs)
+{
+    char names[MAX_SHUTDOWN_VMS][MAX_NAME_LEN + 1];
+    long pids[MAX_SHUTDOWN_VMS];
+    int nvm = 0, left, i;
+    long timeout;
+    struct dirent *de;
+    DIR *d;
+    time_t t0;
+
+    if (!valid_uint(secs, 0, 3600))
+        die("invalid timeout");
+    timeout = strtol(secs, NULL, 10);
+    d = opendir(VM_RUN_DIR);
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL && nvm < MAX_SHUTDOWN_VMS) {
+        size_t len = strlen(de->d_name);
+        char name[MAX_NAME_LEN + 1], sock[256], serial[256], pid[256];
+        FILE *pf;
+        long p = 0;
+
+        if (len < 8 || strncmp(de->d_name, "vm-", 3) != 0 ||
+            strcmp(de->d_name + len - 4, ".pid") != 0 ||
+            len - 7 > MAX_NAME_LEN)
+            continue;
+        memcpy(name, de->d_name + 3, len - 7);
+        name[len - 7] = '\0';
+        if (!valid_name(name))
+            continue;
+        vm_paths(name, sock, serial, pid, sizeof(sock));
+        pf = fopen(pid, "r");
+        if (pf) {
+            if (fscanf(pf, "%ld", &p) != 1) p = 0;
+            fclose(pf);
+        }
+        if (p <= 0 || kill((pid_t)p, 0) != 0)
+            continue;
+        const char *cmds[] = { "{\"execute\":\"cont\"}\r\n",
+            "{\"execute\":\"system_powerdown\"}\r\n", NULL };
+        if (qmp_send(sock, cmds) == 0)
+            printf("vm %s: powerdown sent\n", name);
+        else
+            printf("vm %s: QMP unreachable\n", name);
+        fflush(stdout);
+        strlcpy(names[nvm], name, sizeof(names[0]));
+        pids[nvm++] = p;
+    }
+    closedir(d);
+
+    t0 = time(NULL);
+    for (;;) {
+        left = 0;
+        for (i = 0; i < nvm; i++)
+            if (pids[i] > 0 && kill((pid_t)pids[i], 0) == 0)
+                left++;
+        if (left == 0 || time(NULL) - t0 >= timeout)
+            break;
+        usleep(250000);
+    }
+    for (i = 0; i < nvm; i++) {
+        char sock[256], serial[256], pid[256];
+        int forced = 0;
+
+        if (kill((pid_t)pids[i], 0) == 0) {
+            forced = 1;
+            kill((pid_t)pids[i], SIGTERM);
+            for (int j = 0; j < 30 && kill((pid_t)pids[i], 0) == 0; j++)
+                usleep(100000);
+            if (kill((pid_t)pids[i], 0) == 0)
+                kill((pid_t)pids[i], SIGKILL);
+        }
+        printf("vm %s: %s after %ld s\n", names[i],
+            forced ? "forced off" : "powered off", (long)(time(NULL) - t0));
+        syslog(forced ? LOG_WARNING : LOG_NOTICE, "vmshutdown: %s %s",
+            names[i], forced ? "did not power off in time; killed" :
+            "powered off");
+        vm_paths(names[i], sock, serial, pid, sizeof(sock));
+        unlink(sock);
+        unlink(serial);
+        unlink(pid);
+    }
     return 0;
 }
 
@@ -2786,6 +2932,11 @@ int main(int argc, char *argv[])
         if (argc != 4)
             die("usage: flynas-helper vmstop <name> <tap>");
         rc = do_vmstop(argv[2], argv[3]);
+
+    } else if (strcmp(cmd, "vmshutdown") == 0) {
+        if (argc != 3)
+            die("usage: flynas-helper vmshutdown <seconds>");
+        rc = do_vmshutdown(argv[2]);
 
     } else if (strcmp(cmd, "vmdelete") == 0) {
         if (argc != 4)

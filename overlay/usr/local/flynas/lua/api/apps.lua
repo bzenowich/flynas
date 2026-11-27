@@ -148,9 +148,11 @@ function _M.install(id, body)
 
     local rows, db_err = conn:query(
         "INSERT INTO vms (name, cpus, ram_mb, disk_gb, volume, ip_address, " ..
-        "app_template, status) " ..
-        "VALUES (?, ?, ?, ?, ?, ?, ?, 'stopped') RETURNING *",
-        body.name, cpus, ram, disk, volume, ip, tpl.name)
+        "app_template, autostart, status) " ..
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'stopped') RETURNING *",
+        body.name, cpus, ram, disk, volume, ip, tpl.name,
+        -- app VMs come back after a host reboot unless told otherwise
+        body.autostart == false and 0 or 1)
     if not rows then
         conn:close()
         ngx.log(ngx.ERR, "app install vm insert failed: ", db_err)

@@ -1,0 +1,45 @@
+#!/bin/sh
+#
+# flvms — power the FlyNAS VMs down cleanly when the host shuts down.
+#
+# Starting VMs at boot is not done here: FlyNAS does it itself
+# (lua/vm_autostart.lua, an nginx timer, so the VMs get the same
+# start path, tap, reserved IP and port-forwards as a UI start).
+#
+# At shutdown, rc.shutdown runs this before rc.d/flynas (it REQUIREs
+# flynas, so it stops first).  It is its own script so that
+# "service flynas restart" (a FlyNAS deploy) leaves the VMs running.
+# Each guest gets an ACPI powerdown over QMP and flvms_timeout seconds
+# to power off; whatever is left is then killed (a power cut).  The
+# whole of rc.shutdown is bounded by rcshutdown_timeout (30 s by
+# default, too short for a Docker guest): install.sh raises it.
+#
+# rc.conf:
+#   flvms_enable="YES"       # default
+#   flvms_timeout="60"       # default: rcshutdown_timeout - 15
+
+# PROVIDE: flvms
+# REQUIRE: flynas
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="flvms"
+rcvar="flvms_enable"
+start_cmd=":"
+stop_cmd="flvms_stop"
+
+flvms_stop()
+{
+    ls /var/run/flynas/vm-*.pid >/dev/null 2>&1 || return 0
+    echo "Powering down FlyNAS VMs (up to ${flvms_timeout} s)."
+    /usr/local/flynas/bin/flynas-helper vmshutdown "${flvms_timeout}"
+}
+
+load_rc_config $name
+: ${flvms_enable:="YES"}
+if [ -z "${flvms_timeout}" ]; then
+    flvms_timeout=$(( ${rcshutdown_timeout:-30} - 15 ))
+    [ "${flvms_timeout}" -lt 10 ] && flvms_timeout=10
+fi
+run_rc_command "$1"

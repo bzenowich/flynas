@@ -166,6 +166,13 @@ try {
     }
     if (!fgone) throw new Error('port-forward not removed');
     console.log('remove port-forward: OK');
+    // Autostart toggle (a manual VM starts with it off): on, then off again.
+    if (!(await clickUntil(page, 'Autostart off', 'Autostart on', 5)))
+        throw new Error('autostart did not turn on');
+    console.log('autostart on: OK');
+    if (!(await clickUntil(page, 'Autostart on', 'Autostart off', 5)))
+        throw new Error('autostart did not turn off');
+    console.log('autostart off: OK');
     await clickText(page, 'uitestvm');   // collapse
     await sleep(800);
 

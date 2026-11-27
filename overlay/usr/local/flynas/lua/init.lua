@@ -73,6 +73,15 @@ migrate_column("vms", "app_template", "TEXT")
 -- VMs: whether the app VM's cloud-init seed has been built (first Start).
 -- 0 ⇒ next Start renders the recipe → seed → provisions the guest. §2.11 #6.
 migrate_column("vms", "provisioned", "INTEGER DEFAULT 0")
+-- VMs: start when the host boots (vm_autostart.lua). App VMs default on;
+-- the ones installed before the column existed get it turned on once here.
+do
+    local had = has_column("vms", "autostart")
+    migrate_column("vms", "autostart", "INTEGER DEFAULT 0")
+    if not had and has_column("vms", "autostart") then
+        conn:exec("UPDATE vms SET autostart = 1 WHERE app_template IS NOT NULL")
+    end
+end
 
 -- App templates: description + default monitor definition
 migrate_column("app_templates", "description", "TEXT")

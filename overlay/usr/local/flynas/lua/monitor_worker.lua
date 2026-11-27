@@ -17,6 +17,13 @@ if ngx.worker.id() ~= 0 then
     return
 end
 
+-- Boot-time VM reconciliation + autostart (also worker 0 only; a timer,
+-- so it never delays nginx start). See vm_autostart.lua.
+do
+    local ok, err = pcall(function() require("vm_autostart").schedule() end)
+    if not ok then ngx.log(ngx.ERR, "vm autostart init failed: ", err) end
+end
+
 local last_prune = 0
 
 local function due_monitors(conn)

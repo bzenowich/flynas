@@ -1740,7 +1740,8 @@
     const PACT_VM_CREATE = 36, PACT_VM_DELETE = 37, PACT_VM_START = 38,
           PACT_VM_STOP = 39, PACT_VM_SUSPEND = 40, PACT_VM_RESUME = 41;
     const PACT_VMNET_TOGGLE = 43, PACT_VM_SELECT = 44,
-          PACT_FWD_ADD = 45, PACT_FWD_DELETE = 46, PACT_VM_CONSOLE = 47;
+          PACT_FWD_ADD = 45, PACT_FWD_DELETE = 46, PACT_VM_CONSOLE = 47,
+          PACT_VM_AUTOSTART = 55;
     let vmnetEnabled = false;
     let vmSelected = 0, vmForwards = [];
     let fwdInputs = { host: '', guest: '' };   // focus 24, 25
@@ -1773,7 +1774,7 @@
             const status = write(v.status || 'stopped');
             const ip = write(v.ip_address || '');
             instance.exports.AddVm(v.id, name.off, name.len, spec.off, spec.len,
-                status.off, status.len, ip.off, ip.len);
+                status.off, status.len, ip.off, ip.len, v.autostart ? 1 : 0);
         }
         instance.exports.ClearFwds();
         for (const f of vmForwards) {
@@ -1909,6 +1910,13 @@
             case PACT_VM_CONSOLE:
                 openConsole(arg);
                 break;
+            case PACT_VM_AUTOSTART: {
+                const vm = vmList.find(v => v.id === arg);
+                const on = !(vm && vm.autostart);
+                vmsMutate(sendJSON('PUT', '/api/vms/' + arg, { autostart: on }),
+                    on ? 'Starts at boot' : 'Does not start at boot');
+                break;
+            }
         }
     }
 

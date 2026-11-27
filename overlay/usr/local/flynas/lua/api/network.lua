@@ -239,27 +239,34 @@ function _M.set_vmnet(body)
             json.response({ error = "no uplink interface found" }, 500)
             return
         end
-        local ok, err = exec.vmbridge_up(uplink)
+        local vmnet = require("util.vmnet")
+        local db = require("util.db")
+        local conn = db.open("/usr/local/flynas/flynas.db")
+        if not conn then
+            json.response({ error = "internal error" }, 500)
+            return
+        end
+        local ok, err = vmnet.ensure_bridge(conn, uplink)
         if not ok then
+            conn:close()
             ngx.log(ngx.ERR, "vmbridge up failed: ", err)
             json.response({ error = "enable failed: " .. (err or "?") }, 500)
             return
         end
-        -- Re-apply DHCP reservations + port-forwards now the bridge is up.
-        local vmnet = require("util.vmnet")
-        local db = require("util.db")
-        local conn = db.open("/usr/local/flynas/flynas.db")
-        if conn then
-            vmnet.sync_dhcp(conn)
-            vmnet.sync_forwards(conn)
-            conn:close()
-        end
+        vmnet.set_wanted(conn, true)
+        conn:close()
     else
         local ok, err = exec.vmbridge_down()
         if not ok then
             ngx.log(ngx.ERR, "vmbridge down failed: ", err)
             json.response({ error = "disable failed: " .. (err or "?") }, 500)
             return
+        end
+        local db = require("util.db")
+        local conn = db.open("/usr/local/flynas/flynas.db")
+        if conn then
+            require("util.vmnet").set_wanted(conn, false)
+            conn:close()
         end
     end
     json.response({ status = "ok", enabled = body.enabled and true or false })

@@ -74,7 +74,7 @@ function _M.get(id)
     json.response(vm)
 end
 
--- POST /api/vms  { name, cpus, ram_mb, disk_gb, volume?, iso_path? }
+-- POST /api/vms  { name, cpus, ram_mb, disk_gb, volume?, iso_path?, autostart? }
 function _M.create(body)
     if not vmhost.require_qemu() then return end
     if not body or not valid_name(body.name) then
@@ -113,8 +113,9 @@ function _M.create(body)
 
     local rows, db_err = conn:query(
         "INSERT INTO vms (name, cpus, ram_mb, disk_gb, volume, iso_path, " ..
-        "status) VALUES (?, ?, ?, ?, ?, ?, 'stopped') RETURNING *",
-        body.name, cpus, ram, disk, volume, body.iso_path)
+        "autostart, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'stopped') RETURNING *",
+        body.name, cpus, ram, disk, volume, body.iso_path,
+        (body.autostart == true or body.autostart == 1) and 1 or 0)
     if not rows then
         conn:close()
         ngx.log(ngx.ERR, "vm insert failed: ", db_err)
@@ -170,6 +171,50 @@ function _M.delete(id)
     json.response({ status = "ok" })
 end
 
+-- Start VM row VM (already checked stopped): the first-Start app seed,
+-- then the helper's vmstart (tap, bridge membership, QEMU). The one start
+-- path for the API and the boot-time autostart (vm_autostart.lua).
+-- Returns true, or nil + error.
+function _M.start_vm(conn, vm)
+    -- First Start of an app VM: render the app's cloud-init recipe from the
+    -- OIDC stash → build the NoCloud seed (vmstart auto-attaches it) → mark
+    -- provisioned + consume the once-only secret. Fail loudly rather than boot
+    -- an app that can't provision. §2.11 #6.
+    if vm.app_template and (vm.provisioned or 0) == 0 then
+        local tpl = conn:query_one(
+            "SELECT * FROM app_templates WHERE name = ?", vm.app_template)
+        if tpl and tpl.cloud_init then
+            local apps = require("api.apps")
+            local user_data, rerr = apps.render_user_data(conn, vm, tpl)
+            if not user_data then
+                ngx.log(ngx.ERR, "app seed render failed: ", rerr)
+                return nil, "seed render failed: " .. (rerr or "?")
+            end
+            local sok, serr = exec.vm_seed(vm.name, vm.name, user_data)
+            if not sok then
+                ngx.log(ngx.ERR, "app seed build failed: ", serr)
+                return nil, "seed build failed: " .. (serr or "?")
+            end
+            conn:query("UPDATE vms SET provisioned = 1 WHERE id = ?", vm.id)
+            -- Secret is now baked into the seed; consume the stash copy.
+            conn:query("UPDATE app_provisioning SET delivered = 1, " ..
+                "oidc_secret = NULL WHERE vm_id = ?", vm.id)
+        end
+    end
+
+    local ok, err = exec.vm_start(vm.name, vm.cpus, vm.ram_mb,
+        image_path(vm), vm_tap(vm), vm.mac_address, vm.iso_path or "-")
+    if not ok then
+        ngx.log(ngx.ERR, "vmstart failed: ", err)
+        return nil, "start failed: " .. (err or "?")
+    end
+    conn:query("UPDATE vms SET status = 'running' WHERE id = ?", vm.id)
+    return true
+end
+
+_M.image_path = image_path
+_M.live_status = live_status
+
 -- POST /api/vms/:id/start
 function _M.start(id)
     if not vmhost.require_qemu() then return end
@@ -185,48 +230,34 @@ function _M.start(id)
         json.response({ error = "vm already running" }, 409)
         return
     end
-
-    -- First Start of an app VM: render the app's cloud-init recipe from the
-    -- OIDC stash → build the NoCloud seed (vmstart auto-attaches it) → mark
-    -- provisioned + consume the once-only secret. Fail loudly rather than boot
-    -- an app that can't provision. §2.11 #6.
-    if vm.app_template and (vm.provisioned or 0) == 0 then
-        local tpl = conn:query_one(
-            "SELECT * FROM app_templates WHERE name = ?", vm.app_template)
-        if tpl and tpl.cloud_init then
-            local apps = require("api.apps")
-            local user_data, rerr = apps.render_user_data(conn, vm, tpl)
-            if not user_data then
-                conn:close()
-                ngx.log(ngx.ERR, "app seed render failed: ", rerr)
-                json.response({ error = "seed render failed: " .. (rerr or "?") }, 500)
-                return
-            end
-            local sok, serr = exec.vm_seed(vm.name, vm.name, user_data)
-            if not sok then
-                conn:close()
-                ngx.log(ngx.ERR, "app seed build failed: ", serr)
-                json.response({ error = "seed build failed: " .. (serr or "?") }, 500)
-                return
-            end
-            conn:query("UPDATE vms SET provisioned = 1 WHERE id = ?", vm.id)
-            -- Secret is now baked into the seed; consume the stash copy.
-            conn:query("UPDATE app_provisioning SET delivered = 1, " ..
-                "oidc_secret = NULL WHERE vm_id = ?", vm.id)
-        end
-    end
-
-    local ok, err = exec.vm_start(vm.name, vm.cpus, vm.ram_mb,
-        image_path(vm), vm_tap(vm), vm.mac_address, vm.iso_path or "-")
+    local ok, err = _M.start_vm(conn, vm)
+    conn:close()
     if not ok then
-        conn:close()
-        ngx.log(ngx.ERR, "vmstart failed: ", err)
-        json.response({ error = "start failed: " .. (err or "?") }, 500)
+        json.response({ error = err }, 500)
         return
     end
-    conn:query("UPDATE vms SET status = 'running' WHERE id = ?", id)
-    conn:close()
     json.response({ status = "running" })
+end
+
+-- PUT /api/vms/:id  { autostart }  — start the VM when the host boots
+function _M.update(id, body)
+    if not body or body.autostart == nil then
+        json.response({ error = "autostart required" }, 400)
+        return
+    end
+    local conn = open_db()
+    local vm = conn:query_one("SELECT id FROM vms WHERE id = ?", id)
+    if not vm then
+        conn:close()
+        json.response({ error = "vm not found" }, 404)
+        return
+    end
+    local on = (body.autostart == true or body.autostart == 1) and 1 or 0
+    conn:query("UPDATE vms SET autostart = ? WHERE id = ?", on, id)
+    local row = conn:query_one("SELECT * FROM vms WHERE id = ?", id)
+    conn:close()
+    row.status = live_status(row)
+    json.response(row)
 end
 
 -- POST /api/vms/:id/stop  (ACPI powerdown, wait for poweroff, then the helper

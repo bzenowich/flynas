@@ -339,6 +339,7 @@ local pattern_routes = {
     { "DELETE", "^notifications/(%d+)$",         function(id) monitors_api.delete_channel(tonumber(id)) end },
     { "GET",    "^vms/(%d+)$",                   function(id) vms_api.get(tonumber(id)) end },
     { "DELETE", "^vms/(%d+)$",                   function(id) vms_api.delete(tonumber(id)) end },
+    { "PUT",    "^vms/(%d+)$",                   function(id) vms_api.update(tonumber(id), read_body()) end },
     { "POST",   "^vms/(%d+)/start$",             function(id) vms_api.start(tonumber(id)) end },
     { "POST",   "^vms/(%d+)/stop$",              function(id) vms_api.stop(tonumber(id)) end },
     { "POST",   "^vms/(%d+)/suspend$",           function(id) vms_api.suspend(tonumber(id)) end },

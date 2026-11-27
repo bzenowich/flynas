@@ -96,4 +96,36 @@ function _M.sync_forwards(conn)
     end
 end
 
+-- Is the flynas0 NAT bridge up?
+function _M.bridge_up()
+    local p = io.popen("/sbin/ifconfig flynas0 2>/dev/null")
+    local out = p and p:read("*a") or ""
+    if p then p:close() end
+    return out:find("flags=", 1, true) ~= nil
+end
+
+-- Bring the NAT network up on UPLINK (bridge, pf NAT, dnsmasq) and
+-- re-apply the DHCP reservations and port-forwards from the DB. The one
+-- path for the VMs-page toggle and the boot-time VM autostart, so a
+-- guest started either way lands on the same tap/IP/forwards.
+function _M.ensure_bridge(conn, uplink)
+    local ok, err = exec.vmbridge_up(uplink)
+    if not ok then return nil, err end
+    _M.sync_dhcp(conn)
+    _M.sync_forwards(conn)
+    return true
+end
+
+-- The VMs-page "NAT network" toggle, remembered in config.vmnet ('1' /
+-- '0') so the boot-time autostart can bring it back. nil = never set.
+function _M.wanted(conn)
+    local row = conn:query_one("SELECT value FROM config WHERE key = 'vmnet'")
+    return row and row.value or nil
+end
+
+function _M.set_wanted(conn, on)
+    conn:query("INSERT OR REPLACE INTO config (key, value) VALUES ('vmnet', ?)",
+        on and "1" or "0")
+end
+
 return _M

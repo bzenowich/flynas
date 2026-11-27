@@ -1045,6 +1045,63 @@ any app work. If cloud-init fights on Alpine, fall back per the caveat above.
 
 ## Progress Log
 
+- **2026-11-27**: **VMs come back after a host reboot.** Before this, nothing
+  started a VM at boot, the DB still said `running`, the NAT bridge (toggle
+  state was never stored) stayed down, and a hard `SIGTERM` at shutdown was a
+  power cut for the guests.
+  - `vms.autostart` column (init.lua migration; turned on once for existing
+    app VMs). App installs default it on (`apps.lua`); manual VMs default off.
+    `PUT /api/vms/:id {autostart}`. The VMs page has an "Autostart on/off"
+    button in the expanded row, and `test-vms.mjs` toggles it.
+  - `lua/vm_autostart.lua` runs as an `ngx.timer` from init_worker in worker 0
+    (`monitor_worker.lua`). It is a timer and not an rc.d step because it
+    needs the API's code: `vms.start_vm` (the Start button's path, now
+    shared) and `vmnet.ensure_bridge` (the NAT toggle's path, now shared).
+    The guest gets the same tap, reserved IP and pf forwards, and nginx start
+    never waits on it. Each pass sets rows that say running but have no QEMU
+    to stopped. It then starts autostart VMs once their storage is there:
+    the `/data/<volume>` mount, then the image. Until then it retries with
+    backoff (5 s doubling to 60 s), logging when it starts waiting and every
+    10 min after. Unprovisioned app VMs are skipped, because first Start
+    stays a click. `config.vmnet` now stores the NAT toggle, and boot brings
+    the bridge back when it is `'1'`, or unset with an autostart VM that has
+    an IP. `/var/run/flynas/autostart.state` (boot time plus `done <id>`)
+    limits autostart to once per boot: a reload mid-pass resumes, but a VM
+    the admin stopped stays stopped. The log goes to syslog (tag
+    `flynas-vm`). Waits and failures also go to error.log, which shows only
+    ERR.
+  - `rc.d/flvms` (`REQUIRE: flynas`, `KEYWORD: shutdown`) runs at shutdown,
+    before flynas stops. It calls the new `flynas-helper vmshutdown <s>`:
+    QMP `cont` + `system_powerdown` to every running QEMU, a wait, then
+    SIGTERM/SIGKILL for what is left. It is a separate script so that
+    `service flynas restart` (deploys) leaves the VMs running. rc.shutdown's
+    30 s watchdog is too short for a Docker guest, so install.sh sets
+    `rcshutdown_timeout="90"`, and flvms waits that minus 15 s. `reboot(8)`
+    skips rc.shutdown and so skips this; use `shutdown -r`.
+  - Fixed an x86 build break in `do_vmstart`: `knet` was declared only on
+    aarch64 (from 6f8e9fd).
+  - Pi: the `@VBLK` hammer2 RAID6 array (da0s1-da3s1) that holds seafpi is
+    not a FlyNAS volume, so it is now an fstab line by serial,
+    `/dev/serno/<4 slices>@VBLK /data/r6pi hammer2 rw,noauto`, which
+    `rc.d/flvolumes` mounts before FlyNAS. Nothing new was needed: hammer2
+    RAID6 mounts from fstab (`noauto`, because `mount -a` failing would drop
+    to single user). The hammer2-raid6 suite newfs's these s1 slices: unmount
+    `/data/r6pi` (stop seafpi first) before a suite run, and recreate
+    `@VBLK` after. If the label is gone, flvolumes just logs a failed mount,
+    and autostart waits for `/data/r6pi`.
+  - Verified on h2dev (x86) with `vault1`: reboot → `vmshutdown` powered it
+    off (guest console shows `reboot: Power down`), then after boot it was
+    marked stopped and the bridge came up. It was restarted with the same
+    lease and forward. A VM on an unmounted volume waited and logged across
+    an nginx reload, then started 15 s after the mount appeared. A VM
+    stopped by hand stayed stopped after a reload. test-vms.mjs: ALL OK.
+    Verified on the Pi (kernel #15) with `shutdown -r now`: seafpi powered
+    off in 19 s; flvolumes mounted `/data/r6pi`; seafpi was marked stopped,
+    the bridge came up on genet0, and seafpi was started 4 s after FlyNAS. It
+    got 10.77.0.101, with rdr 20001→80 and 21001→8082. FlyNAS 200, Seahub
+    302 and `/api2/ping/` 200, and fileserver `/protocol-version` 200 ~75 s
+    later.
+
 - **2026-09-07 (later)**: **VaultWarden recipe — §2.11 step 8, 2 of 9.**
   `lua/recipes/vaultwarden.yaml` + `OIDC_REDIRECTS`/`RECIPES` entries. Verified
   on h2dev: provisions clean, `/alive` 200, and SSO live —

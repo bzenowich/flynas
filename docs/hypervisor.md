@@ -1334,6 +1334,13 @@ Alpine 6.18 guest, 4 vCPU / 2 GB, seafpi running idle alongside.
   array, `flynas-helper vmstart ...`, then `netbridge up genet0`, `addm`
   the tap to flynas0, rewrite `dhcp-hosts`/`fwd-spec` from the DB,
   `dhcpreload`, `pffwd genet0` (what `vmnet.lua` does). VM autostart at
-  boot is a FlyNAS gap.
+  boot was a FlyNAS gap. **Closed 2026-11-27:** per-VM `autostart`,
+  `lua/vm_autostart.lua` (boot-time reconcile + start through the API's
+  own start path), `rc.d/flvms` (ACPI powerdown at host shutdown), and
+  the array in fstab (`/dev/serno/...s1:...@VBLK /data/r6pi hammer2
+  rw,noauto`, mounted by `rc.d/flvolumes`). A `shutdown -r now` of the
+  Pi on #15 powered seafpi off in 19 s, and seafpi came back on its own:
+  Seahub 302 on :20001 and the fileserver on :21001, ~80 s after FlyNAS
+  started (FlyNAS-plan.md progress log, 2026-11-27).
 - **Left:** FlyNAS helper/recipe integration, a same-session vblk
   comparison, xattrs/READDIRPLUS/uid squash/DAX.

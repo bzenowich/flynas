@@ -278,6 +278,7 @@ CLAY_WASM_EXPORT("TakeAction") int TakeAction(void) {
 #define PACT_VOL_READD       52
 #define PACT_STOR_ENCRYPT    53   // toggle "Encrypt" on the create form
 #define PACT_STOR_RK_DONE    54   // recovery key written down: hide it
+#define PACT_VM_AUTOSTART    55   // toggle a VM's start-at-boot
 // Low 6 bits = action code, remaining bits = row id
 #define PACT_PACK(action, arg) ((action) | ((arg) << 6))
 
@@ -929,6 +930,7 @@ typedef struct {
     Clay_String spec;     // "1 vCPU · 256 MB · 1 GB" formatted in JS
     Clay_String status;   // "running" | "stopped" | "suspended"
     Clay_String ip;       // bridge IP
+    bool autostart;       // started when the host boots
 } VmRow;
 
 typedef struct {
@@ -971,7 +973,7 @@ CLAY_WASM_EXPORT("AddVm")
 void AddVm(int id, uint32_t nameOff, uint32_t nameLen,
            uint32_t specOff, uint32_t specLen,
            uint32_t statusOff, uint32_t statusLen,
-           uint32_t ipOff, uint32_t ipLen) {
+           uint32_t ipOff, uint32_t ipLen, bool autostart) {
     if (vmRowCount >= MAX_ROWS) return;
     vmRows[vmRowCount++] = (VmRow) {
         .id = id,
@@ -979,6 +981,7 @@ void AddVm(int id, uint32_t nameOff, uint32_t nameLen,
         .spec = poolString(specOff, specLen),
         .status = poolString(statusOff, statusLen),
         .ip = poolString(ipOff, ipLen),
+        .autostart = autostart,
     };
 }
 
@@ -2458,6 +2461,19 @@ void VmsCard(void) {
                     .padding = { 26, 0, 2, 6 },
                     .childGap = 4,
                 } }) {
+                    CLAY(CLAY_IDI("VmAutoRow", v->id), { .layout = {
+                        .childGap = 10,
+                        .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+                    } }) {
+                        CLAY_TEXT(CLAY_STRING("Start when the NAS boots:"),
+                            CLAY_TEXT_CONFIG({ .fontId = FONT_ID_BODY, .fontSize = 13,
+                                .textColor = COLOR_MUTED }));
+                        // distinct labels: the NAT toggle is a bare "On"/"Off"
+                        SmallButton(CLAY_IDI("VmAutostart", v->id),
+                            v->autostart ? CLAY_STRING("Autostart on") : CLAY_STRING("Autostart off"),
+                            v->autostart ? COLOR_GOOD : COLOR_MUTED, HandlePageButton,
+                            (void *)(intptr_t)PACT_PACK(PACT_VM_AUTOSTART, v->id));
+                    }
                     CLAY_TEXT(CLAY_STRING("Port forwards (host -> guest):"),
                         CLAY_TEXT_CONFIG({ .fontId = FONT_ID_BODY, .fontSize = 13,
                             .textColor = COLOR_MUTED }));

@@ -142,7 +142,7 @@ pw groupmod "$FLYNAS_GROUP" -m www
 step "Deploying files"
 cp -R "${OVERLAY_DIR}/." /
 chmod +x /usr/local/etc/rc.d/flynas /usr/local/etc/rc.d/flvolumes \
-    /usr/local/etc/rc.d/flcrypt
+    /usr/local/etc/rc.d/flcrypt /usr/local/etc/rc.d/flvms
 chmod +x "${FLYNAS_DIR}"/cron/*.sh 2>/dev/null || true
 
 # --- Compile and install setuid helper ---
@@ -321,6 +321,15 @@ fi
 # data volumes are fstab "noauto"; rc.d/flvolumes mounts them at boot
 if ! grep -q 'flvolumes_enable' /etc/rc.conf; then
     echo 'flvolumes_enable="YES"' >> /etc/rc.conf
+fi
+# VMs autostart from FlyNAS itself (lua/vm_autostart.lua); rc.d/flvms
+# powers them down cleanly at shutdown.  A Docker guest needs more than
+# rc.shutdown's default 30 s watchdog (flvms waits rcshutdown_timeout - 15).
+if ! grep -q 'flvms_enable' /etc/rc.conf; then
+    echo 'flvms_enable="YES"' >> /etc/rc.conf
+fi
+if ! grep -q 'rcshutdown_timeout' /etc/rc.conf; then
+    echo 'rcshutdown_timeout="90"' >> /etc/rc.conf
 fi
 
 # --- Done ---

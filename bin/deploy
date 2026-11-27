@@ -41,9 +41,10 @@ rsync -a -e "$VM_RSYNC_RSH" \
     --exclude 'ssl/' \
     --exclude 'logs/' \
     "$OVERLAY"/usr/local/flynas/ "$VM_TARGET":/usr/local/flynas/
-echo "==> rsync rc.d/flynas"
+echo "==> rsync rc.d/flynas rc.d/flvms"
 rsync -a -e "$VM_RSYNC_RSH" \
-    "$OVERLAY"/usr/local/etc/rc.d/flynas "$VM_TARGET":/usr/local/etc/rc.d/flynas
+    "$OVERLAY"/usr/local/etc/rc.d/flynas "$OVERLAY"/usr/local/etc/rc.d/flvms \
+    "$VM_TARGET":/usr/local/etc/rc.d/
 
 # Permissions. There is no `flynas` USER on the box — only the group (gid
 # flynas); nginx runs `www`, which is a member. www needs group-write on the
