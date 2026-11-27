@@ -47,7 +47,28 @@ function _M.render_user_data(conn, vm, tpl)
         -- admin's browser request, so this is the host that browser used.
         AUTHORIZE_URL = oidc.authorize_base(conn) .. "/authorize",
     }
-    return cloudinit.render(tpl.cloud_init, vars)
+    local ud, err = cloudinit.render(tpl.cloud_init, vars)
+    if not ud then return nil, err end
+    -- FlyNAS admins' SSH keys, for the guest's default user (diagnosis:
+    -- top, docker stats, logs). Appended as a top-level cloud-config key,
+    -- so a recipe must not set its own ssh_authorized_keys. From the NAS:
+    -- ssh alpine@<guest ip> (on the flynas0 bridge), then doas; root's
+    -- account is locked, so sshd refuses it even with the key.
+    local keys = conn:query(
+        "SELECT k.public_key FROM ssh_keys k JOIN users u ON u.id = k.user_id " ..
+        "WHERE u.is_admin = 1") or {}
+    local lines = {}
+    for _, k in ipairs(keys) do
+        local pk = (k.public_key or ""):gsub("[\r\n]", "")
+        if pk:match("^ssh%-[%w%-]+ [%w+/=]+") or pk:match("^ecdsa%-[%w%-]+ [%w+/=]+") then
+            lines[#lines + 1] = "  - '" .. pk:gsub("'", "''") .. "'"
+        end
+    end
+    if #lines > 0 then
+        ud = ud:gsub("\n*$", "\n") .. "ssh_authorized_keys:\n" ..
+            table.concat(lines, "\n") .. "\n"
+    end
+    return ud
 end
 
 local function open_db()

@@ -153,6 +153,39 @@ write_files:
 
       log "pulling images"
       for t in 1 2 3; do docker compose pull -q && break; sleep 10; done
+
+      # Tuning (dfly/tools/seafbench; measured on the Pi, 10 clients):
+      # - /tmp on tmpfs: the Go fileserver stages each web upload in full
+      #   in /tmp (Go multipart) before cutting it into blocks, so on disk
+      #   every uploaded byte was written twice. Half the guest's RAM; a
+      #   single web upload larger than that fails (the desktop client
+      #   uploads blocks and never stages).
+      # - nginx: /seafhttp runs unbuffered, and nginx then moves data in
+      #   proxy_buffer_size / client_body_buffer_size pieces (4-16 KB by
+      #   default); 1 MB pieces cut its CPU by a third.
+      # Rewritten on every provision run; compose merges the override.
+      TMPFS_MB=$(awk '/^MemTotal:/ { printf "%d", $2 / 2048 }' /proc/meminfo)
+      IMG=seafileltd/seafile-mc:13.0-latest
+      NG=/etc/nginx/sites-enabled/seafile.nginx.conf
+      if docker run --rm --entrypoint cat $IMG $NG > nginx-seafile.conf.orig 2>/dev/null &&
+         grep -q 'proxy_request_buffering off;' nginx-seafile.conf.orig; then
+        awk '{ print } /proxy_request_buffering off;/ {
+          print "        proxy_buffer_size 1m;"
+          print "        proxy_buffers 4 1m;"
+          print "        proxy_busy_buffers_size 2m;"
+          print "        client_body_buffer_size 1m;" }' nginx-seafile.conf.orig > nginx-seafile.conf
+        NGVOL="      - /opt/seafile/nginx-seafile.conf:$NG:ro"
+      else
+        log "nginx tuning skipped (no stock seafile.nginx.conf in the image)"
+        NGVOL=""
+      fi
+      { echo "services:"
+        echo "  seafile:"
+        echo "    tmpfs:"
+        echo "      - /tmp:size=${TMPFS_MB}m"
+        if [ -n "$NGVOL" ]; then echo "    volumes:"; echo "$NGVOL"; fi
+      } > compose.override.yml
+      log "tuning: /tmp tmpfs ${TMPFS_MB} MB, nginx 1 MB buffers: $( [ -n "$NGVOL" ] && echo on || echo off)"
       log "starting seafile"
       docker compose up -d
 
@@ -191,6 +224,15 @@ write_files:
           'name': (False, 'name'),
           'email': (False, 'contact_email'),
       }
+      EOF
+        cat >> $S <<'EOF'
+
+      # --- FlyNAS tuning (written by the FlyNAS recipe) ---
+      # Keep Seahub's DB connections open: Django's default opens one per
+      # request (connect + 4 setup queries). Host, user, password and
+      # database name still come from the SEAFILE_MYSQL_* environment.
+      DATABASES = {'default': {'ENGINE': 'django.db.backends.mysql',
+                               'CONN_MAX_AGE': 300, 'CONN_HEALTH_CHECKS': True}}
       EOF
         docker compose restart seafile
         t0=$(date +%s)

@@ -25,6 +25,7 @@ const SHOTS = process.env.SHOTS || '/tmp/flynas-uitest';
 const APP = process.env.APP || 'Forgejo';
 const VM = process.env.APP_VM || 'forgepi';
 const WAIT_MIN = Number(process.env.APP_WAIT_MIN || 120);
+const APP_PATH = process.env.APP_PATH || (APP === 'Seafile' ? 'accounts/login/' : '');   // a page that answers 200 when up
 const KEEP = process.env.KEEP === '1';
 const NAT_OFF = process.env.NAT_OFF !== '0';
 const RESUME = process.env.RESUME === '1';
@@ -277,7 +278,7 @@ try {
     await page.screenshot({ path: `${SHOTS}/pi-app-running.png` });
     }
 
-    if (!(await waitHttp(appUrl, WAIT_MIN))) throw new Error(`app never answered 200 within ${WAIT_MIN} min`);
+    if (!(await waitHttp(appUrl + APP_PATH, WAIT_MIN))) throw new Error(`app never answered 200 within ${WAIT_MIN} min`);
     times.first200 = el();
     log(`first HTTP 200 from ${appUrl}: OK`);
 
@@ -347,7 +348,7 @@ try {
     log('stop: OK (status stopped, app port dead)');
     const t1 = Date.now();
     if (!(await clickUntil(page, 'Start', 'Stop', 5))) throw new Error('restart did not take');
-    if (!(await waitHttp(appUrl, WAIT_MIN))) throw new Error('app did not come back after restart');
+    if (!(await waitHttp(appUrl + APP_PATH, WAIT_MIN))) throw new Error('app did not come back after restart');
     times.restart200 = `${Math.round((Date.now() - t1) / 1000)}s after Start`;
     log(`restart -> HTTP 200 again: OK (${times.restart200})`);
 
