@@ -134,7 +134,10 @@ def main():
     p.add_argument("--files", type=int, default=40)
     p.add_argument("--max-gb", type=float, default=14)
     p.add_argument("--out", default=".")
+    p.add_argument("--size", type=int, default=0, help="fixed file size in bytes instead of the mix")
     a = p.parse_args()
+    if a.size:
+        SIZES[:] = [(a.size, 1)]
     base = a.url if a.url.endswith("/") else a.url + "/"
     cookies = json.load(open(a.cookies))
     rid = setup(base, cookies, a.clients)
