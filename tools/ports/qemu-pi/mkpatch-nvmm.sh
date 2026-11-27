@@ -10,7 +10,7 @@ target/arm/nvmm/nvmm.c follows target/i386/nvmm (accel, memory listener)
 and target/arm/hvf (run loop, PSCI, WFI, vtimer).  virt: GICv2 only, no
 PMU, no EL2/EL3/MTE, PA bits clamped to the kernel's IPA width.  See
 dfly/docs/hypervisor.md §3.6 and §7 (P4).  Stage B: nvmm-gic.c, the
-in-kernel GICv2 (§3.5).  nvmm-vdev.c: the kernel's virtio-mmio net/blk
+in-kernel GICv2 (§3.5).  nvmm-vdev.c: the kernel's virtio-mmio net/blk/fs
 devices (§3.7), with its -object type in qapi/qom.json.
 
 H

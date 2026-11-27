@@ -417,6 +417,150 @@ wait.
   - QEMU opens the backend and passes the fd with `MACH_CONF_VDEV`. The
     kernel keeps its own file reference.
 
+### 3.8 Host directories in app VMs: virtio-fs (2026-11-27)
+**Goal:** an app VM (Linux guest) mounts a host hammer2 directory
+directly (`mount -t virtiofs TAG /mnt`). Today an app's data lives in its
+qcow2 image, invisible to SMB/NFS, snapshots per share and the FlyNAS file
+browser.
+
+**Options weighed (evidence from the tree, 2026-11-27):**
+
+- **(a) in-kernel virtio-fs in `nvmm_aarch64_vio.c`, FUSE served through
+  the DragonFly VFS, no DAX.** Chosen.
+  - Reuses everything §3.7 already has: virtio-mmio v2 transport, split
+    rings with EVENT_IDX/INDIRECT, `vq_chain`/`vio_xfer`, worker kthreads,
+    and the zero-copy path of vblk (`VOP_READ`/`VOP_WRITE` on DMAP iovecs
+    of held guest pages). Only the request decoder is new.
+  - No QEMU in the data path, no BQL, no extra process or memory sharing.
+  - The FUSE ABI is in the tree (`sys/vfs/fuse/fuse_abi.h`, 7.28): the
+    structs, opcodes and flags, including `max_pages`.
+  - Risk: a bug is a host panic, not a crashed daemon, and the guest
+    reaches VFS code paths directly. Mitigated by the narrow op set and
+    the confinement rules below.
+- **(b) userland virtiofsd over vhost-user.** Not possible here without
+  porting work bigger than (a):
+  - vhost-user needs the guest RAM shared with the daemon
+    (memory-backend-memfd/file, `share=on`). `nvmm_hva_map()` (nvmm.c)
+    replaces QEMU's mapping of guest RAM with its own anonymous VM object
+    (`os_vmobj_create` + a fixed `os_vmobj_map` over the hva), so a
+    file-backed share would be silently dropped.
+  - Our QEMU build has `CONFIG_VHOST*`, `CONFIG_EVENTFD` and
+    `CONFIG_MEMFD` undefined: meson disables `have_vhost_user` when
+    `host_os != 'linux'` and libvhost-user is a Linux-only subproject;
+    `event_notifier-posix.c` says a pipe-emulated eventfd "won't do".
+  - virtiofsd (Rust) is Linux-only (`/proc/self/fd`, `openat2`,
+    `O_PATH`, `renameat2`, Linux capabilities). Every request would also
+    cross two context switches (vCPU exit -> QEMU -> daemon).
+- **(c) QEMU's virtio-9p.** The fallback, not needed:
+  - qemu-9.2.4 `meson.build:2320` only builds virtfs for
+    `host_os == 'linux' or host_os == 'darwin'`; our configure prints
+    "VirtFS (9P) support: NO". It would need a DragonFly backend port
+    (xattr, `*at` semantics), runs in QEMU's main loop under the BQL, and
+    9p is known slow (one msize-bounded request in flight per fid, no
+    page-cache coherence model).
+
+**Guest side.** Alpine 3.24 (`linux-virt` 6.18.60) ships `fuse.ko` and
+`virtiofs.ko`. The Linux virtio-fs driver: device ID 26, config
+`{tag[36], le32 num_request_queues}`, queue 0 = hiprio (FORGET,
+BATCH_FORGET, INTERRUPT: no reply), queues 1.. = requests. It mounts with
+`default_permissions` and `allow_other`, so the guest checks permissions
+itself and never sends ACCESS. `max_pages` is bounded by the ring size
+(256 here, minus header descriptors).
+
+**FUSE ops** (`vfs_op()`):
+
+| op | host |
+|---|---|
+| INIT | 7.28 max; ASYNC_READ, ATOMIC_O_TRUNC, BIG_WRITES, AUTO_INVAL_DATA, PARALLEL_DIROPS, MAX_PAGES (128 pages = 512 KB), CACHE_SYMLINKS; WRITEBACK_CACHE with `debug.nvmm_vio.fs_wbcache=1`. Resets the session. |
+| LOOKUP, GETATTR, SETATTR, READLINK, STATFS | `nlookup` + `cache_vget`, `VOP_GETATTR/SETATTR/READLINK`, `VFS_STATFS` |
+| MKDIR, MKNOD, CREATE, SYMLINK, LINK | `VOP_NMKDIR/NCREATE/NMKNOD/NLINK`, `vn_open(O_CREAT|O_NOFOLLOW)`, `kern_symlink`; then chown to the request's uid/gid |
+| UNLINK, RMDIR, RENAME, RENAME2 | `kern_unlink/kern_rmdir/kern_rename`; RENAME_NOREPLACE emulated (pre-lookup), EXCHANGE/WHITEOUT EINVAL |
+| OPEN, RELEASE, READ, WRITE, FLUSH, FSYNC | a `struct file` per handle (`falloc` + `VOP_OPEN`); READ/WRITE go zero-copy through `vio_rw()` like vblk, with a per-handle sequential hint |
+| OPENDIR, READDIR, RELEASEDIR, FSYNCDIR | `VOP_READDIR` with cookies -> `fuse_dirent`; no handle (fh 0) |
+| FORGET, BATCH_FORGET, INTERRUPT, DESTROY | drop lookup counts; INTERRUPT ignored (requests are not interruptible) |
+| others (xattrs, ACCESS, LSEEK, FALLOCATE, COPY_FILE_RANGE, locks, READDIRPLUS, SYNCFS, SETUPMAPPING) | ENOSYS: the guest remembers and falls back (local locks, generic lseek) |
+
+**Node ids.** A node = a referenced vnode plus one namecache handle where
+it was found (the parent for lookups below it). Hashed by id and by vnode
+pointer, so hard links and repeated lookups of one file get one node id.
+Ids are a 64-bit counter never reused within a device's life, so a stale
+id from the guest finds nothing (ESTALE) rather than another file. A node
+lives while the guest's lookup count (LOOKUP/CREATE/MKDIR/LINK/SYMLINK
+minus FORGET) or a request in progress holds it; root (id 1) is
+permanent. INIT and device reset drop the whole session. Cost: one vnode
+reference per inode the guest caches; Linux FORGETs under memory
+pressure, but a guest with a huge dentry cache pins as many host vnodes.
+If that ever matters, keep only the namecache handle and get the vnode
+through `VFS_VPTOFH`/`VFS_FHTOVP`.
+
+**Security: confinement.** The server runs with the credential of the
+opener of the directory (QEMU = root on FlyNAS) and does no permission
+checks of its own: the guest's root is root on the share, as with
+virtiofsd's default. What it guarantees is that nothing outside the
+share is reachable:
+
+- Every name is one component: NUL-terminated inside the request, 1..255
+  bytes, no `/`, not `.` or `..`.
+- Lookups start at the parent node's namecache handle with
+  `nlookup_init_root()`, whose root and jail are the share, and without
+  `NLC_FOLLOW`: a symlink is never followed on the host (the guest gets
+  the link and resolves it in its own namespace). CREATE adds
+  `O_NOFOLLOW`. Even a followed link would stop at the share root.
+- Node ids and file handles are hash keys, never pointers.
+- No device nodes (MKNOD of CHR/BLK = EPERM); set-id bits are cleared on
+  non-directories at create and chmod.
+- Mount points below the share are crossed, as nullfs would.
+
+**uid/gid.** Identity mapping: guest uid/gid = host uid/gid, new objects
+are chowned to the request's uid/gid. FlyNAS shares are owned by NAS
+users (1001+) while container apps run as their own uids, so the recipe has to set the app's user to the share owner, or
+the share gets an ACL-like group. A per-device uid/gid squash (all guest
+ids -> one host uid) is a small addition if needed.
+
+**Concurrency.** `debug.nvmm_vio.fs_queues` request queues (1..4, the
+guest uses one per vCPU up to that) plus the hiprio queue;
+`fs_workers` kthreads per request queue (default 8) pop requests, so
+one slow fsync or a cold read does not stall a `stat`. The node and
+handle tables have one lock, held only for the hash operations; the VFS
+does its own locking.
+
+**QEMU and FlyNAS.** `-object nvmm-vdev,id=f0,dev=fs,file=DIR,tag=TAG,slot=29`
+(QEMU opens DIR `O_RDONLY|O_DIRECTORY`, the tag travels in the conf's
+serial field, 20 bytes max). flynas-helper vmstart would take an extra
+`share=` argument naming a dataset path it validates (under `/data`, a
+real directory, no symlinks), add the object when `debug.nvmm_vio`
+exists, and the recipe adds `TAG /data virtiofs defaults 0 0` to the
+guest's fstab.
+
+**Performance expectations.** Same data path as vblk (§3.7: 80–95 MB/s
+seq write, 200–320 MB/s read on the Pi), plus per-request FUSE overhead
+(header copy and a vnode lookup). Two caches remain: the guest page cache
+and the host buffer cache hold the same data (DAX would map the host's
+pages into stage 2 instead, a later project). Metadata-heavy work costs
+a request per op where a guest file system on vblk would hit its own
+cache.
+
+**Effort.** The prototype (kernel ~1100 lines, QEMU ~25) fits a day.
+FlyNAS integration (helper argument + validation, recipe fstab, UI
+choice of share) about a day; xattrs (Docker overlay on the share is
+not a goal), READDIRPLUS, uid squash and DAX are follow-ups.
+
+**Known blocker: EFI boot.** With the fs device present, the guest's
+UEFI firmware (`edk2-aarch64-code.fd`, ArmVirtQemu) hangs before grub
+hands over to Linux; without it the same guest boots in 24–30 s. QMP
+`info registers` plus a frame-pointer walk puts the vCPU in a
+MicroSecondDelay polling loop called from VirtioFsDxe (firmware image
+offsets 0x6ea08/0x70868/0x746c4 fall inside its PE image), and the
+device never sees a QUEUE_NOTIFY (`debug.nvmm_vio` notify and fs_req
+unchanged). So the firmware's own virtio-fs driver binds our device and
+waits for something it never gets; it does not reach the point of
+sending FUSE_INIT. Next step: read edk2 VirtioFsDxe (`VirtioFsInit`,
+`VirtioFsSendReceive`) against our register model (status sequence,
+QUEUE_NUM_MAX, which queues it enables). The prototype boots Linux
+directly (`fsvm.sh` `DIRECT=1`: the image's own vmlinuz/initramfs);
+FlyNAS VMs boot through EFI, so this must be fixed (or the device
+hidden from the firmware) before integration.
+
 ## 4. Phases and exit tests
 
 Each phase is developed and tested on QEMU `virt,virtualization=on`
@@ -1151,3 +1295,30 @@ So guests keep ext4 (or XFS), and the app recipes
 - never `nobarrier`, never a database's fsync off, and keep InnoDB's
   doublewrite and Postgres's `full_page_writes`: a 16 KB or 8 KB page is
   several 4 KB guest sectors and hammer2 cannot stop a crash tearing it.
+
+### virtio-fs prototype (2026-11-27)
+Design and option choice in §3.8. In-kernel device type 3
+(`NVMM_AARCH64_VDEV_FS`) in `nvmm_aarch64_vio.c`, FUSE 7.28 over DragonFly
+VFS from the vblk worker kthreads; QEMU `-object
+nvmm-vdev,dev=fs,file=DIR,tag=TAG` (patch 0020). Test guest:
+`tools/ports/qemu-pi/pi/fsvm.sh` (slirp only, `DIRECT=1` because of the
+EFI hang in §3.8). Pi, kernel #14, test module loaded from
+`/vm/vfs/nvmm-vfs.ko` (not installed in `/boot/kernel`; the old one is
+backed up as `nvmm-pre-vfs.ko`), share on the RAID6 hammer2 `/data`,
+Alpine 6.18 guest, 4 vCPU / 2 GB, seafpi running idle alongside.
+
+- **Functional:** create, cat, rename, hard link (nlink 2), symlink and
+  readlink, chmod, chown, truncate, utimes, 500-file readdir + partial
+  unlink + rmdir, `mv -n`, rename onto own hard link, mkfifo; `mknod c`
+  gets EPERM; absolute symlinks resolve in the guest's namespace and `..`
+  of the mount root is the guest's parent (no host escape). A 512 MB
+  random file: same sha256 in the guest (after drop_caches) and on the
+  host.
+- **Throughput (2 GB, MB/s):** dd write 1M conv=fsync 95.3, dd read
+  (guest cache dropped) 193; fio buffered 1M qd16 write 69.8 / read 128,
+  128k qd4 write 62.1 / read 125; fio direct 1M qd16 write 69.6 / read
+  166. vblk reference (§3.7, not the same session) 80–95 / 206–321.
+- **Counters:** 86k requests, errors are lookups' ENOENT, no broken
+  queues; fs_nodes and fs_fhs back to 0 after guest shutdown.
+- **Left:** the EFI hang, FlyNAS helper/recipe integration, a same-session
+  vblk comparison, xattrs/READDIRPLUS/uid squash/DAX.

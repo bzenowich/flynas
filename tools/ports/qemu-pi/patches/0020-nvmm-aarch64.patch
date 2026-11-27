@@ -3,7 +3,7 @@ target/arm/nvmm/nvmm.c follows target/i386/nvmm (accel, memory listener)
 and target/arm/hvf (run loop, PSCI, WFI, vtimer).  virt: GICv2 only, no
 PMU, no EL2/EL3/MTE, PA bits clamped to the kernel's IPA width.  See
 dfly/docs/hypervisor.md §3.6 and §7 (P4).  Stage B: nvmm-gic.c, the
-in-kernel GICv2 (§3.5).  nvmm-vdev.c: the kernel's virtio-mmio net/blk
+in-kernel GICv2 (§3.5).  nvmm-vdev.c: the kernel's virtio-mmio net/blk/fs
 devices (§3.7), with its -object type in qapi/qom.json.
 
 --- a/meson.build
@@ -128,7 +128,7 @@ devices (§3.7), with its -object type in qapi/qom.json.
  
 --- a/qapi/qom.json
 +++ b/qapi/qom.json
-@@ -1070,6 +1070,37 @@
+@@ -1070,6 +1070,40 @@
  
  
  ##
@@ -136,15 +136,17 @@ devices (§3.7), with its -object type in qapi/qom.json.
 +#
 +# An in-kernel virtio-mmio device of an NVMM arm64 guest (FlyNAS).
 +#
-+# @dev: net or blk
++# @dev: net, blk or fs
 +#
 +# @ifname: net: the tap interface
 +#
-+# @file: blk: the backing regular file
++# @file: blk: the backing regular file; fs: the shared directory
 +#
 +# @mac: net: the guest MAC address
 +#
 +# @serial: blk: the GET_ID serial
++#
++# @tag: fs: the mount tag (at most 20 bytes)
 +#
 +# @readonly: blk: read-only disk (default: false)
 +#
@@ -158,6 +160,7 @@ devices (§3.7), with its -object type in qapi/qom.json.
 +            '*file': 'str',
 +            '*mac': 'str',
 +            '*serial': 'str',
++            '*tag': 'str',
 +            '*readonly': 'bool',
 +            '*slot': 'uint32' } }
 +
@@ -166,7 +169,7 @@ devices (§3.7), with its -object type in qapi/qom.json.
  # @ObjectType:
  #
  # Features:
-@@ -1115,6 +1146,7 @@
+@@ -1115,6 +1149,7 @@
      { 'name': 'memory-backend-memfd',
        'if': 'CONFIG_LINUX' },
      'memory-backend-ram',
@@ -174,7 +177,7 @@ devices (§3.7), with its -object type in qapi/qom.json.
      { 'name': 'memory-backend-shm',
        'if': 'CONFIG_POSIX' },
      'pef-guest',
-@@ -1190,6 +1222,7 @@
+@@ -1190,6 +1225,7 @@
        'memory-backend-memfd':       { 'type': 'MemoryBackendMemfdProperties',
                                        'if': 'CONFIG_LINUX' },
        'memory-backend-ram':         'MemoryBackendProperties',
@@ -1522,16 +1525,20 @@ devices (§3.7), with its -object type in qapi/qom.json.
 +type_init(nvmm_arm_gic_register_types)
 --- /dev/null
 +++ b/target/arm/nvmm/nvmm-vdev.c
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,293 @@
 +/*
 + * An in-kernel virtio-mmio device of an NVMM guest (dfly/docs/hypervisor.md
 + * §3.7): nvmm.ko emulates a virtio-net on a tap or a virtio-blk on a
-+ * regular file in one of the virt board's virtio-mmio slots, so the
++ * regular file, or a virtio-fs on a directory, in one of the virt board's
++ * virtio-mmio slots, so the
 + * guest's I/O never exits to QEMU.  This object only opens the backend
 + * and hands it to the kernel:
 + *
 + *   -object nvmm-vdev,id=n0,dev=net,ifname=tap60,mac=52:54:00:12:34:56,slot=31
 + *   -object nvmm-vdev,id=d0,dev=blk,file=disk.img,readonly=off,serial=abc,slot=30
++ *   -object nvmm-vdev,id=f0,dev=fs,file=/data/share,tag=share,slot=29
++ *
++ * (guest: mount -t virtiofs share /mnt)
 + *
 + * The slot's window (0x0a000000 + slot * 0x200) and SPI (48 + slot) are the
 + * board's, as is its device tree node; the kernel answers the window's
@@ -1572,6 +1579,7 @@ devices (§3.7), with its -object type in qapi/qom.json.
 +    char *file;
 +    char *mac;
 +    char *serial;
++    char *tag;
 +    bool readonly;
 +    uint32_t slot;
 +
@@ -1667,8 +1675,22 @@ devices (§3.7), with its -object type in qapi/qom.json.
 +            strncpy(c->serial, s->serial, sizeof(c->serial));
 +        }
 +        s->fd = qemu_open(s->file, s->readonly ? O_RDONLY : O_RDWR, errp);
++    } else if (g_strcmp0(s->type, "fs") == 0) {
++        if (!s->file || !s->tag || s->ifname) {
++            error_setg(errp, "nvmm-vdev: dev=fs takes file= (a directory) "
++                       "and tag=");
++            return;
++        }
++        if (strlen(s->tag) > sizeof(c->serial)) {
++            error_setg(errp, "nvmm-vdev: tag longer than %zu",
++                       sizeof(c->serial));
++            return;
++        }
++        c->type = NVMM_AARCH64_VDEV_FS;
++        strncpy(c->serial, s->tag, sizeof(c->serial));
++        s->fd = qemu_open(s->file, O_RDONLY | O_DIRECTORY, errp);
 +    } else {
-+        error_setg(errp, "nvmm-vdev: dev must be net or blk");
++        error_setg(errp, "nvmm-vdev: dev must be net, blk or fs");
 +        return;
 +    }
 +    if (s->fd < 0) {
@@ -1703,6 +1725,7 @@ devices (§3.7), with its -object type in qapi/qom.json.
 +NVMM_VDEV_STR(file)
 +NVMM_VDEV_STR(mac)
 +NVMM_VDEV_STR(serial)
++NVMM_VDEV_STR(tag)
 +
 +static bool nvmm_vdev_get_readonly(Object *obj, Error **errp)
 +{
@@ -1749,6 +1772,7 @@ devices (§3.7), with its -object type in qapi/qom.json.
 +    g_free(s->file);
 +    g_free(s->mac);
 +    g_free(s->serial);
++    g_free(s->tag);
 +}
 +
 +static void nvmm_vdev_class_init(ObjectClass *oc, void *data)
@@ -1768,6 +1792,8 @@ devices (§3.7), with its -object type in qapi/qom.json.
 +                                  nvmm_vdev_set_mac);
 +    object_class_property_add_str(oc, "serial", nvmm_vdev_get_serial,
 +                                  nvmm_vdev_set_serial);
++    object_class_property_add_str(oc, "tag", nvmm_vdev_get_tag,
++                                  nvmm_vdev_set_tag);
 +    object_class_property_add_bool(oc, "readonly", nvmm_vdev_get_readonly,
 +                                   nvmm_vdev_set_readonly);
 +    object_class_property_add(oc, "slot", "uint32", nvmm_vdev_get_slot,
