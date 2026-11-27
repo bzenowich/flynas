@@ -9,6 +9,7 @@
 //   APP=Forgejo  APP_VM=forgepi  APP_WAIT_MIN=120  KEEP=0  NAT_OFF=1  RESUME=0
 //   APP_CPUS (expected vCPUs; default 4 on an aarch64 host, TCG or NVMM, else the template's)
 //   ACCEL (expected host accel, e.g. nvmm or tcg; unchecked when unset)
+//   APP_VOLUME (install through the API onto /data/$APP_VOLUME), APP_RAM (MB)
 // CLEANUP=1 only stops and deletes $APP_VM through the API, then exits
 // (CLEANUP_STOP_ONLY=1: stop it and keep it).
 // Screenshots go to $SHOTS (default /tmp/flynas-uitest).
@@ -242,6 +243,17 @@ try {
     await page.keyboard.type(VM);
     t0.v = Date.now();
     let installed = false;
+    if (process.env.APP_VOLUME) {
+        // The install form has no volume choice: the API takes one
+        // (the helper needs /data/$APP_VOLUME to be a mountpoint).
+        const ir = await api(page, `/api/apps/${tplApp.id}/install`, 'POST', {
+            name: VM, volume: process.env.APP_VOLUME,
+            ...(process.env.APP_RAM ? { ram_mb: Number(process.env.APP_RAM) } : {}),
+        });
+        if (ir.status !== 200 && ir.status !== 201)
+            throw new Error(`API install on ${process.env.APP_VOLUME}: ${ir.status} ${JSON.stringify(ir.data)}`);
+        installed = true;
+    }
     for (let a = 0; a < 3 && !installed; a++) {
         await clickNthText(page, 'Install', idx);
         installed = await waitFor(page, `${APP} installed`, { prefix: true }, 15);
