@@ -1,0 +1,11 @@
+--- a/chronos/sendfile.nim	2026-06-07 15:00:47.897859321 -0400
++++ b/chronos/sendfile.nim	2026-11-27 08:26:28.632993496 -0500
+@@ -59,7 +59,7 @@
+       -1
+ 
+ elif defined(freebsd) or defined(openbsd) or defined(netbsd) or
+-     defined(dragonflybsd):
++     defined(dragonfly):
+   import oserrno
+   type
+     SendfileHeader* {.importc: "struct sf_hdtr",
