@@ -17,7 +17,8 @@
 # dnsmasq 2.91 (h2dev's package version; DHCP for the app-VM bridge) is
 # built too, into /usr/local/sbin/dnsmasq. `ONLY=dnsmasq bin/arm-flynas-runtime`
 # rebuilds just dnsmasq into an existing WORK/rt and repacks the tarball
-# (ONLY=helper does the same for flynas-helper + flcrypt).
+# (ONLY=helper does the same for flynas-helper + flcrypt, ONLY=blake3 for
+# Drive's libblake3.so).
 #
 # Patches (all small, all applied here):
 #  - LuaJIT Makefile: DragonFly as a cross target (LUAJIT_OS_BSD).
@@ -102,6 +103,13 @@ build_helper() {
     sh "$F/src/flcrypt/build-arm.sh" "$RT/usr/local/sbin/flcrypt" > /dev/null
 }
 
+build_blake3() {	# libblake3.so (NEON) for Drive uploads: ffi.load("blake3")
+    step blake3
+    mkdir -p "$RT/usr/local/lib"
+    CC=$CC ARCH=aarch64 sh "$REPO/overlay/usr/local/flynas/src/blake3/build.sh" \
+        "$RT/usr/local/lib/libblake3.so"
+}
+
 pack() {
     OUT=$WORK/flynas-runtime-aarch64.tgz
     tar -czf "$OUT" --owner=0 --group=0 --mode=go-w -C "$RT" usr
@@ -114,7 +122,8 @@ if [ -n "${ONLY:-}" ]; then	# ONLY="dnsmasq helper": refresh those in WORK/rt
         case $o in
         dnsmasq) build_dnsmasq ;;
         helper) build_helper ;;
-        *) echo "ONLY: unknown step $o (dnsmasq, helper)" >&2; exit 1 ;;
+        blake3) build_blake3 ;;
+        *) echo "ONLY: unknown step $o (dnsmasq, helper, blake3)" >&2; exit 1 ;;
         esac
     done
     pack
@@ -203,6 +212,22 @@ s = s.replace(a, a + '\n/* LibreSSL defines the error code but has no client-hel
     '#ifdef LIBRESSL_VERSION_NUMBER\n#undef SSL_ERROR_WANT_CLIENT_HELLO_CB\n#endif\n', 1)
 open(p, 'w').write(s)
 EOF
+# nginx kqueue: register the EVFILT_USER notify event with its udata at
+# EV_ADD. nginx sets udata only on the later NOTE_TRIGGER kevent, and
+# DragonFly (unlike FreeBSD/macOS) does not update udata when it modifies an
+# EVFILT_USER knote (kern_event.c, user_filtops branch), so the event came
+# back with udata NULL: every thread-pool completion (ngx.run_worker_thread,
+# aio threads) crashed the worker (SIGSEGV in ngx_kqueue_process_events).
+python3 - "$OR/nginx-1.25.3/src/event/modules/ngx_kqueue_module.c" <<'EOF'
+import sys
+p = sys.argv[1]; s = open(p).read()
+a = '    notify_kev.flags = EV_ADD|EV_CLEAR;\n    notify_kev.fflags = 0;\n    notify_kev.udata = 0;\n'
+assert s.count(a) == 1
+s = s.replace(a, '    notify_kev.flags = EV_ADD|EV_CLEAR;\n    notify_kev.fflags = 0;\n'
+    '    /* DragonFly keeps the EV_ADD udata on NOTE_TRIGGER */\n'
+    '    notify_kev.udata = NGX_KQUEUE_UDATA_T ((uintptr_t) &notify_event);\n')
+open(p, 'w').write(s)
+EOF
 # configure runs its probes on the Pi: the binary goes over ssh, its
 # stdout and exit status come back.
 # (root's shell on the Pi is csh, hence the uploaded sh script)
@@ -265,6 +290,7 @@ cp -R "$ST"/usr/local/share/luajit-2.1* "$RT/usr/local/share/"
 # ffi.load("sqlite3") / ("argon2") resolve through the ld-elf hints
 echo /usr/local/lib > "$RT/usr/local/libdata/ldconfig/flynas"
 build_dnsmasq
+build_blake3
 find "$RT" -type f \( -perm -u+x -o -name '*.so*' \) \
     -exec llvm-strip-18 --strip-unneeded {} \; 2>/dev/null || true
 

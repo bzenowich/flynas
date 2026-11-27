@@ -22,12 +22,14 @@ ffi.cdef[[
     const char *sqlite3_column_name(sqlite3_stmt *stmt, int N);
     int sqlite3_column_type(sqlite3_stmt *stmt, int N);
     int sqlite3_column_int(sqlite3_stmt *stmt, int N);
+    int64_t sqlite3_column_int64(sqlite3_stmt *stmt, int N);
     double sqlite3_column_double(sqlite3_stmt *stmt, int N);
     const char *sqlite3_column_text(sqlite3_stmt *stmt, int N);
 
     int sqlite3_bind_text(sqlite3_stmt *stmt, int idx,
         const char *value, int n, void(*)(void*));
     int sqlite3_bind_int(sqlite3_stmt *stmt, int idx, int value);
+    int sqlite3_bind_int64(sqlite3_stmt *stmt, int idx, int64_t value);
     int sqlite3_bind_double(sqlite3_stmt *stmt, int idx, double value);
     int sqlite3_bind_null(sqlite3_stmt *stmt, int idx);
 ]]
@@ -115,6 +117,10 @@ local function bind_params(stmt, params, n)
         elseif t == "number" then
             if v == math.floor(v) and v >= -2147483648 and v <= 2147483647 then
                 lib.sqlite3_bind_int(stmt, i, v)
+            elseif v == math.floor(v) and v >= -9007199254740992 and v <= 9007199254740992 then
+                -- file sizes (Drive) pass 2^31; bound as a double they would
+                -- come back REAL from expressions like SUM()
+                lib.sqlite3_bind_int64(stmt, i, v)
             else
                 lib.sqlite3_bind_double(stmt, i, v)
             end
@@ -156,7 +162,9 @@ function _M:query(sql, ...)
             local name = ffi.string(lib.sqlite3_column_name(stmt[0], col))
             local ctype = lib.sqlite3_column_type(stmt[0], col)
             if ctype == SQLITE_INTEGER then
-                row[name] = lib.sqlite3_column_int(stmt[0], col)
+                -- int64, not int: a column_int read truncates values past
+                -- 2^31 (file sizes); exact as a Lua number up to 2^53
+                row[name] = tonumber(lib.sqlite3_column_int64(stmt[0], col))
             elseif ctype == SQLITE_FLOAT then
                 row[name] = lib.sqlite3_column_double(stmt[0], col)
             elseif ctype == SQLITE_TEXT then

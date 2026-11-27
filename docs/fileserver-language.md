@@ -443,6 +443,8 @@ come from the upstream release; pass `-d:blake3Dir=` to Nim.
 - `ngx.run_worker_thread` and `aio threads` for upload writes (the
   proposed mitigation) were not measured. Neither was how much a HAMMER2
   stall hurts other requests on the same worker.
+  Since measured: `docs/drive.md` (thread pool recommended; TLS
+  measured there too).
 - The chronos server was checked for function only (one streamed PUT), not
   benchmarked. Mummy was not run on the Pi.
 - Go's pprof and Delve were not tried on dragonfly/arm64. Neither were
