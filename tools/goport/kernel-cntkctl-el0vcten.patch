@@ -1,0 +1,24 @@
+--- a/sys/platform/arm64/aarch64/gtimer.c	2026-11-24 15:30:38.598551966 -0500
++++ b/sys/platform/arm64/aarch64/gtimer.c	2026-11-27 00:09:35.753223347 -0500
+@@ -197,6 +197,21 @@
+ static void
+ gtimer_intr_enable(struct cputimer_intr *cti)
+ {
++	uint64_t kctl;
++
++	/*
++	 * Let EL0 read CNTFRQ_EL0/CNTVCT_EL0 (EL0VCTEN), as FreeBSD and
++	 * Linux do: Go >= 1.27 spins on CNTVCT_EL0 in procyield and libc
++	 * could use it for a syscall-free clock_gettime.  The physical
++	 * counter and the EL0 timer registers stay EL1-only.  The reset
++	 * value is UNKNOWN; the Pi 4 firmware leaves it 0 (SIGILL).
++	 */
++	kctl = READ_SPECIALREG(cntkctl_el1);
++	kctl &= ~(uint64_t)0x3ff;	/* EL0PCTEN..EL0PTEN, EVNT* */
++	kctl |= 0x2;			/* EL0VCTEN */
++	WRITE_SPECIALREG(cntkctl_el1, kctl);
++	isb();
++
+ 	gtimer_disarm();
+ 	gic_unmask(gtimer_ppi);
+ 	/*
