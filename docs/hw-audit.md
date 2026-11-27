@@ -633,6 +633,9 @@ and FreeBSD `if_genet.c`:
 
 ## 8. Top 10, ranked by gain/effort
 
+Items 1-5, 7 and 8 are done and deployed (Pi kernel #26, 2026-11-27).
+Item 9's code is in, but the depth stays 7. Results are in §11.
+
 | # | Change | Gain | Effort | Risk |
 |---|---|---|---|---|
 | 1 | **No edge bounce for device-read-only DMA** (a `BUS_DMA_WRITE`-style flag; genet TX, xhci OUT, UAS/umass command IUs) | Removes one memcpy of all host and VM egress plus bounce bookkeeping: 5–10% of a core at line rate *(est.)*. Count with `edge_bounces` (E1) | small | low |
@@ -720,3 +723,96 @@ should record `vmstat -i`, `top -SH` and the relevant sysctl deltas.
   - `sysctl hw.busdma`, `dev.genet`, `dev.uas`, `hw.usb`, `kern.cam.da.0`,
     `hw.sensors`, `vfs.hammer2`;
   - `vmstat -i`, `dmesg`, and the bounce and interrupt rates over 10 s.
+
+---
+
+## 11. Results (2026-11-27, Pi kernel #26)
+
+Fork commits:
+
+| Commit | Items |
+|---|---|
+| `cf73d9086b` | 1, 7: busdma `BUS_DMA_WRITE` and dc loops |
+| `7aacd45ec1` | 2: genet |
+| `b83f7f3c7f` | 4: `asm_ones32` |
+| `09715f3736` | 5: RCB |
+| `0a7e92473e` | 8: `-mcpu`, CRC32C |
+| `8574ddddae` | 9: uas `max_tags` |
+
+The libc work (item 3) is fork `eee41b1994` and `b720a27047`, from the
+hwperf-libc agent.
+
+Scripts are in `tools/hwperf/` (README there). The baseline is kernel #17
+(`kernel8-good.img`). The FAT holds #26 as `kernel8.img` and #17 as
+`kernel8-prev.img`. CPU is whole-Pi `kern.cp_time` busy over 4 cores,
+with the seafpi VM idle (under 10%). Network CPU varies by ±4 points
+between runs.
+
+| # | Change | Before (#17) | After (#26) |
+|---|---|---|---|
+| 1 | `BUS_DMA_WRITE` (genet TX, USB OUT) | edge bounces: TX 185k/s, RX 18k/s; disk ~1000/s | TX 5/s, RX 5/s (the rest are USB IN loads, below) |
+| 2 | genet status block, checksum offload, batched CONS | TX1 62% / RX1 46% CPU at 117 MB/s | TX1 38-42%, RX1 34-44%; TX x4 44% → 38%; RX x4 31% → 29-35%. rr p50 181 µs (179 before) |
+| 3 | libc AOR string routines | stock libc | swapped (`/lib/libc.so.8`, md5 799f46…; stock saved as `/lib/libc.so.8.pre-aor`). The static nginx does not use it |
+| 4 | `asm_ones32` | C loop | 2.7x (userland bench, same inputs) |
+| 5 | PCIe RCB bits | 4 × 1M s9 writes 65 MB/s per disk | 65 MB/s per disk: no change, the shared link is the limit. Kept for Linux parity; `hw.bcm_pcib.rcb=0` turns it off |
+| 7 | One dsb per sync, cached line size | 4K: 22.3-23.3k IOPS; 1M read 16-20% CPU | 22.3k IOPS; 15-19% CPU |
+| 8 | CRC32C instructions, `-mcpu=cortex-a72+nocrypto` | table CRC32C | 11.5x CRC32C; `-mcpu` alone measured no change |
+| 9 | uas `max_tags` / 31 tags | 7 tags | still 7 by default (see below) |
+
+4K is 4 disks × 8 readers × 4K random reads on the s9 slices
+(`ab.sh 7`). Its IOPS figures come in steps of about 4%, because the run
+lasts a whole number of seconds.
+
+**What the bisection found (kernels #18-#26).** #18 had every item, and
+it lost 15-20% of 4K IOPS (17.6-19.7k) and nearly doubled 1M-read CPU
+(27-32%). There were two causes:
+
+- **Item 7 as first written.** The `dc` asm carried a `"memory"`
+  clobber, so the compiler reloaded the global line size after every
+  `dc`, and that load stalled behind the `dc`. Holding the line size in
+  a local, with one empty clobber after the loop, fixed the CPU cost
+  (#22: 15-20%).
+- **`USB_MAX_EP_STREAMS` 32.** This cost about 12% of 4K IOPS: 19.7k on
+  two boots of #22, against 21.3-22.3k on #25 and #26.
+  `xhci_transfer_insert()` cleans the endpoint's whole TRB ring from the
+  cache twice per transfer, and at 32 streams the ring is 2560 B instead
+  of 640 B. That is the likely cause; it was not profiled.
+  - 31 tags were stable: 0 resets on the Pi, with `max_tags=7` working
+    as a fallback, and the QEMU usb-uas run passed.
+  - 31 tags showed no gain at 8 readers per disk.
+  - So the depth stays 7. The follow-up is a ranged flush of only the
+    TRBs `xhci_transfer_insert` touches, then 32 again, measured at more
+    than 8 readers per disk.
+
+**Leftovers and findings:**
+- **pf defeats TX checksum offload.** `pf_check_out` fills in every
+  outbound checksum in software (`net/pf/pf_ioctl.c:3227-3229`). The Pi
+  runs pf for the VM NAT, so TX packets are still summed on the CPU
+  (`asm_ones32` is about 8% of a TX profile). Fixing this means teaching
+  pf to keep `CSUM_TCP`/`CSUM_UDP` pending for packets it does not
+  rewrite.
+- **The remaining edge bounces are USB IN.** Each UAS status IU read is
+  272 B in a buffer that shares its tail line, so it costs one bounce
+  per I/O. Short 4 B IN loads also bounce. Padding the status buffer
+  and its length to 64 B would remove the per-I/O bounce.
+- **The uas tests were run with QD ≤ 8 per disk only.** QD 16 and 31
+  were not measured.
+- **One silent reset.** The Pi reset once, with no panic message,
+  at the start of a 4-disk 4K run on test kernel #24. The log showed repeated
+  under-voltage events around it. The rerun on the same kernel, and
+  every other run, was clean, so this looks like a brownout, not a
+  kernel bug (no serial capture).
+
+**Verification on #26:**
+- ssh works; FlyNAS returns 200.
+- seafpi :20001 gives 302, and :21001/protocol-version gives 200.
+- `/data/r6pi` is mounted.
+- uas resets 0; `hw.usb.xhci.stream_resets` 0.
+- `integ2s9.sh` passes: 16 of 16 copies match, 4 raw and 4 filesystem
+  per disk on da0s9/da1s9.
+- `/root/integ2.sh` itself was **not** run: it writes the whole of da0
+  and da1, which now hold the live array.
+- rr p50 181 µs; send 116.6 MB/s, get 117.1 MB/s.
+- **x86_64 check: pending.** h2dev was not running. The MI changes are
+  `sys/bus_dma.h`, `usb_busdma.c`, `uas.c`, `xhci.h` and `icrc32.c`. x86
+  busdma ignores the new flag, and the CRC code is under `__aarch64__`.

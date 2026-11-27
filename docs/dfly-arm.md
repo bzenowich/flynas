@@ -2468,6 +2468,37 @@ dfly `e3b1823`, `bcf2a2a`, `c02ee88` (tools/kerntest).
   - #17 is now `kernel8-good.img`. The old good image (Nov 24) is
     `kernel8-good-1.img`, and #15 is `kernel8-prev.img`.
 
+**Progress 9c (2026-11-27): hw-audit items 1-5, 7, 8; Pi kernel #26 and
+the AOR libc deployed.** The details and before/after table are in
+`docs/hw-audit.md` §11. The fork commits are `cf73d9086b` (busdma
+`BUS_DMA_WRITE`, dc loops), `7aacd45ec1` (genet), `b83f7f3c7f`
+(`asm_ones32`), `09715f3736` (RCB), `0a7e92473e` (`-mcpu`, CRC32C) and
+`8574ddddae` (uas `max_tags`).
+
+- **Network edge bounces:** from 185k/s (TX) and 18k/s (RX) down to
+  about 5/s.
+- **genet:** checksum offload, with RX verified in hardware. TX offload
+  is undone while pf is on.
+- **Speedups:** `asm_ones32` is 2.7x, CRC32C 11.5x.
+- **Disk:** at #17's level again after a bisection (#18-#26) found two
+  regressions. One was a dc loop that reloaded the line size after every
+  `dc`. The other was `USB_MAX_EP_STREAMS` 32, which costs about 12% of
+  4K IOPS because of whole-ring TRB cache flushes in xhci. The depth
+  stays 7; `hw.usb.uas.max_tags` and the stream clamp are in.
+- **libc:** `/lib/libc.so.8` is now the AOR build. The stock copy is
+  saved as `/lib/libc.so.8.pre-aor`.
+- **FAT images:**
+  - `kernel8.img` = #26
+  - `kernel8-prev.img` = #17
+  - `kernel8-good.img` = #17, untouched
+  - `kernel8-test.img` = #26
+- **Verification:** FlyNAS, seafpi, r6pi, 0 uas resets, the s9
+  integrity test and rr all pass.
+- **Pending:** the x86_64 build check.
+- **Do not run `/root/integ2.sh` any more:** it writes the whole of da0
+  and da1, which hold the live array. Use `tools/hwperf/integ2s9.sh`
+  instead.
+
 ### Effort summary
 
 | Phase | Weeks |

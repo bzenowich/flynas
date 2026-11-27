@@ -1,0 +1,18 @@
+hw-audit (docs/hw-audit.md) measurement scripts, used for the 2026-11-27
+before/after numbers.  The Pi-side scripts expect to live in /root/hwb
+(copy them there); they only touch the s9 scratch slices.
+
+Pi side (run over ssh, Pi lock held):
+  snap.sh        one counter snapshot (time, cp_time, busdma, interrupts)
+  disk.sh        E6 4 x 1M writes + reads on da*s9, E7 16 readers 4K/8K
+  e7.sh          E7 random reads only
+  ab.sh N        CAM openings N, then 4-disk x 8 readers 4K and 1M reads
+  pct.sh N S     kern.pctrack snapshots for S seconds into /root/hwb/pct.N
+  integ2s9.sh    /root/integ2.sh retargeted to da0s9/da1s9 (the original
+                 writes whole disks and would destroy the live array)
+Host side:
+  net.sh         E1 network: nativeload.py S/G x4 and x1 against nativesrv
+  cpu.py LOG     per-phase CPU % and counter deltas from snap lines
+  sym.py K.debug PCFILE   pctrack histogram by function
+  boot.sh IMG [K.bin]     install K.bin as kernel8-test.img only, point
+                 config.txt at IMG, reboot, wait for ssh + idle VM
