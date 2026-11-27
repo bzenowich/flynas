@@ -161,6 +161,10 @@ else
         "${FLYNAS_DIR}/src/flcrypt/flcrypt.c" \
         -L/usr/lib/priv -lprivate_crypto -ldevmapper -lprop -lutil \
         || warn "flcrypt build failed; encrypted volumes will not work"
+    # libblake3.so for Drive uploads (the runtime tarball ships its own)
+    step "Building libblake3"
+    sh "${FLYNAS_DIR}/src/blake3/build.sh" /usr/local/lib/libblake3.so \
+        || warn "libblake3 build failed; Drive uploads will not work"
 fi
 chown root:"$FLYNAS_GROUP" "${FLYNAS_DIR}/bin/flynas-helper"
 chmod 4750 "${FLYNAS_DIR}/bin/flynas-helper"
@@ -187,6 +191,14 @@ chmod 2770 "${FLYNAS_DIR}/run"
 
 chgrp "$FLYNAS_GROUP" /var/run/flynas /var/log/flynas
 chmod 2775 /var/run/flynas /var/log/flynas
+
+# --- Build-dependent nginx includes ---
+#
+# drive-threads.conf (thread_pool, only with --with-threads), tls-openssl.conf
+# (TLS 1.3 suite order, only for OpenSSL builds) and a default drive.conf.
+step "Writing build-dependent nginx config"
+sh "${FLYNAS_DIR}/scripts/nginx-features.sh" /usr/local/bin/openresty \
+    || warn "nginx-features.sh failed; Drive runs inline, TLS 1.3 order is the library default"
 
 # --- SQLite database ---
 

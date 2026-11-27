@@ -143,9 +143,9 @@ What the numbers say:
 1. **TLS dominates the CPU.** The A72 has no AES instructions: AES-256-GCM
    (Python's default TLS 1.3 suite) costs 76 ms of nginx CPU per MB,
    ChaCha20 46, plain http 23. The Pi is CPU-bound at 27-50 MB/s, not
-   array-bound. Recommended follow-up: `ssl_prefer_server_ciphers on` with
-   ChaCha20 suites first, so browsers that offer AES-GCM first still get
-   ChaCha20 (not done; it changes every FlyNAS connection).
+   array-bound. Follow-up done 2026-11-27 (§5.1): server order with the
+   ChaCha20 suites first, so clients that offer AES-GCM first still get
+   ChaCha20.
 2. **(b) removes the multi-second stalls; (a) does not.** Whenever the
    disk side gets slow (array busy, plain http where the disk becomes the
    bottleneck, short PATCHes where a finish/fsync/SQLite commit comes every
@@ -164,12 +164,8 @@ What the numbers say:
    its tail (max 2.3 s). 2 workers are worse in every column. Keep `auto`
    (4).
 5. Even idle, `/api/session` takes 27 ms p50 and up to 255 ms p99 while
-   `/api/health` takes 0.65 ms single-threaded. Likely cause (not
-   verified): `util/db.lua` opens and closes `flynas.db` per request, and
-   the last close checkpoints and deletes the WAL and shm with synchronous
-   UFS metadata writes on the SD card, stalling that worker. That is a
-   blocking-I/O stall in the FlyNAS API itself, independent of Drive, and
-   worth a persistent per-worker connection.
+   `/api/health` takes 0.65 ms single-threaded. Cause measured and fixed
+   2026-11-27 (§5.2): the per-request open/close of `flynas.db`.
 
 ## 3. Recommendation: (b), `ngx.run_worker_thread`, as the default
 
@@ -198,6 +194,116 @@ worker the same way. `conf/drive-aio*.conf` is the hook: a file with
   `creation-defer-length`, `concatenation`, `checksum` and `expiration`
   extensions are absent. Abandoned uploads are never expired.
 - h2dev can't test thread mode (pkg nginx has no `--with-threads`).
-  `install.sh` doesn't create `conf/drive-threads.conf` or `drive.conf`;
-  on the Pi they were put in place by hand.
+  (`install.sh` and `bin/deploy` now write `drive-threads.conf` and a
+  default `drive.conf` to match the build, §5.3.)
 - The kernel `EVFILT_USER` fix (§1.4) is not made.
+
+## 5. Follow-up 2026-11-27: TLS suite order, API latency, install parity
+
+### 5.1 ChaCha20 in server order
+
+`conf/nginx.conf`: `ssl_prefer_server_ciphers on` and one `ssl_ciphers`
+list, TLS 1.3 names first (`TLS_CHACHA20_POLY1305_SHA256`, then the two
+AES-GCM suites), then ECDHE-ECDSA/RSA CHACHA20-POLY1305, then the AES-GCM
+suites. The two nginx builds need different mechanisms for TLS 1.3:
+
+- **Pi: LibreSSL 3.6.1** (the base system's private libssl; `nginx -V`
+  says "built with LibreSSL"). LibreSSL has no `SSL_CONF` API, so nginx
+  refuses `ssl_conf_command`. It does accept TLS 1.3 suite names in the
+  cipher string (`ssl_ciph.c`: a named 1.3 suite replaces the default 1.3
+  list), and its TLS 1.3 server picks with `ssl3_choose_cipher()`, which
+  honours `SSL_OP_CIPHER_SERVER_PREFERENCE` for 1.3 as for 1.2.
+- **h2dev: OpenSSL 3.0** (pkg openresty). OpenSSL skips the 1.3 names in
+  the cipher string and takes its 1.3 order from `ssl_conf_command
+  Ciphersuites ...`, written to `conf/tls-openssl.conf` only for OpenSSL
+  builds (optional glob include). Server preference also covers 1.3.
+
+Not `PrioritizeChaCha`: it picks ChaCha only when the client lists it
+first (phones without AES hardware), so PCs and phones with AES
+instructions would still get AES-GCM, which is what costs the Pi. The
+goal is ChaCha whenever the client offers it at all.
+
+Verified with `openssl s_client` from the host, on both: default
+handshake → `TLS_CHACHA20_POLY1305_SHA256` (1.3) and
+`ECDHE-ECDSA-CHACHA20-POLY1305` (1.2); a client listing AES-256-GCM first
+still gets ChaCha20 on both versions; a client without ChaCha gets
+`TLS_AES_128_GCM_SHA256` / `ECDHE-ECDSA-AES128-GCM-SHA256`.
+
+Pi, `tools/drive/bench.sh`, 8 clients × 64 MB files in 8 MB PATCHes,
+thread mode, Python's default client (offers AES-256-GCM first). One run
+each; seafpi's qemu used 45-103% of a CPU alongside, so ±15%.
+
+| run | suite | upload MB/s | nginx CPU | ms CPU per MB |
+|---|---|---|---|---|
+| before (old conf, old db.lua) | AES-256-GCM | 20.7 | 180% | 87 (qemu at 103%) |
+| before (old conf, new db.lua) | AES-256-GCM | 28.7 | 211% | 74 |
+| after (new conf, old db.lua) | ChaCha20 | 34.0 | 181% | 53 |
+| after (new conf, new db.lua) | ChaCha20 | 35.1 | 161% | 46 |
+
+### 5.2 Why cheap admin requests took 27 ms
+
+Measured, not assumed. A LuaJIT script on the Pi (as `www`, through the
+real `util/db.lua`) timed each phase of the `require_session` pattern
+(open, the session JOIN, close), 50 iterations:
+
+| | open | query | close | total |
+|---|---|---|---|---|
+| no other connection open (how FlyNAS ran) | 8.1 p50 / 53 p90 | 0.19 | 3.3 / 37 | 11.7 / 79 ms |
+| one other connection held open | 1.2 | 0.13 | 0.19 | 1.5 ms |
+| query on a kept connection | | 0.09 | | |
+
+No worker kept a connection, so every request was the last one to close
+`flynas.db`: SQLite checkpoints and deletes `-wal` and `-shm`, and the
+next open creates them again, each a synchronous UFS metadata update on
+the SD card. Not the cause: the query itself (0.1-0.2 ms), PRAGMAs, any
+per-request write (`require_session` only reads; there is no session
+touch), TOTP or crypto (not on this path). `/api/session` paid it twice:
+the router's `require_session` and again in `auth_api.session`.
+
+A commit costs 2.5 ms p50 with `synchronous = FULL` on the SD card and
+0.07 ms with `NORMAL`. Cheap GETs don't commit, so this is not on the
+27 ms path; FlyNAS keeps the default `FULL` because the writes are
+security state (sessions, users, TOTP, OIDC grants) that must not come
+back after a power cut. No prepared-statement cache either: a whole
+query on a kept connection is 0.09 ms.
+
+**Fix** (`util/db.lua`): `db.open()` returns one shared connection per
+worker for databases under `/usr/local/flynas/` and `close()` keeps it,
+so none of the ~60 call sites changed. Rules, in the code's comment:
+not in `init_by_lua` (the master; a SQLite connection must not cross
+`fork()`), not for data-volume databases (Drive's `drive.db`: an fd held
+for the worker's life would make that volume's `umount` fail), not in
+thread-pool VMs. Sharing between the requests and timers of one worker
+is safe because `query()`/`exec()` never yield, so statements can't
+interleave and no read snapshot outlives a statement; `close()` rolls
+back an explicit transaction left open. Multiple workers on one WAL file
+is what WAL and `busy_timeout` are for; the setuid helper doesn't touch
+the DB, and `cron/hourly-snapshots.sh` uses the sqlite3 CLI as before
+(it now finds `-wal`/`-shm` already there, owned by `www`).
+`auth_api.session` reuses the router's `ngx.ctx.user`.
+
+Latency from the host, sequential keep-alive GETs (300 each, ms):
+
+| | Pi before p50/p90/p99 | Pi after | h2dev before | h2dev after |
+|---|---|---|---|---|
+| `/api/session` | 25.9 / 104 / 163 | 1.74 / 2.5 / 2.8 | 12.5 / 15.3 / 19.4 | 4.45 / 4.8 / 5.7 |
+| `/api/users` | 26.1 / 29 / 159 | 2.02 / 2.6 / 3.5 | 12.2 / 13.5 / 21.3 | 4.56 / 4.9 / 5.8 |
+| `/api/setup/status` | 13.8 / 20 / 82 | 1.78 / 2.3 / 3.5 | 8.3 / 9.2 / 12.3 | 4.17 / 4.5 / 5.0 |
+| `/api/health` | 1.6 / 2.1 / 2.5 | 0.88 / 1.1 / 1.4 | 4.0 / 4.5 / 5.4 | 3.9 / 4.3 / 4.8 |
+| `/` (117 KB) | 4.6 / 5.2 / 6.0 | 4.05 / 4.6 / 6.1 | 14.1 / 15.6 / 18.2 | 14.6 / 16.2 / 18.4 |
+
+h2dev goes through an ssh tunnel (~3.9 ms floor, see `/api/health`).
+Under the 8-client upload (the bench runs above), the `/api/session`
+probe went from 94 p50 / 472 p99 ms (new TLS, old db.lua) to 4.3 / 77.
+
+### 5.3 Install parity
+
+`scripts/nginx-features.sh` (run by `install.sh` and `bin/deploy`) reads
+`nginx -V` and writes the build-dependent includes: `drive-threads.conf`
+only with `--with-threads`, `tls-openssl.conf` only for OpenSSL, and a
+default `drive.conf` (`root = /var/db/flynas-drive`, `io` = thread or
+inline to match) only when none exists, so the Pi's `root =
+/data/r6pi/drive` stays. `install.sh` also builds `libblake3.so` on
+x86_64 (the Pi's runtime tarball ships it). Run on h2dev (threads=no,
+tls=openssl) and the Pi (threads=yes, tls=libressl); a fresh install
+(`bin/fresh-install`) was not run.

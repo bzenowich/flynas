@@ -32,6 +32,7 @@ ffi.cdef[[
     int sqlite3_bind_int64(sqlite3_stmt *stmt, int idx, int64_t value);
     int sqlite3_bind_double(sqlite3_stmt *stmt, int idx, double value);
     int sqlite3_bind_null(sqlite3_stmt *stmt, int idx);
+    int sqlite3_get_autocommit(sqlite3 *db);
 ]]
 
 local SQLITE_OK = 0
@@ -48,7 +49,7 @@ local lib = ffi.load("sqlite3")
 local _M = {}
 local mt = { __index = _M }
 
-function _M.open(path)
+local function open_conn(path)
     local handle = ffi.new("sqlite3*[1]")
     local rc = lib.sqlite3_open(path, handle)
     if rc ~= SQLITE_OK then
@@ -80,12 +81,74 @@ function _M.open(path)
     return self
 end
 
+-- Per-worker shared connections for the system database.
+--
+-- Opening flynas.db per request used to cost 8 ms p50 (50+ ms p90) on the
+-- Pi's SD card and closing it another 3 ms: when the last connection to a
+-- WAL database closes, SQLite checkpoints and deletes -wal and -shm, and
+-- the next open creates them again, each a synchronous UFS metadata
+-- update. Measured 2026-11-27: open+query+close 11.6 ms p50 / 79 ms p90
+-- with no other connection open, 1.5 ms with one held open, and the query
+-- alone on a kept connection 0.09 ms. /api/session opened twice, which
+-- was most of its 27 ms.
+--
+-- So db.open() hands every request and timer of a worker the same
+-- connection for paths under /usr/local/flynas/ (the system DB on the root
+-- fs), and close() keeps it. Not data-volume databases (Drive's drive.db):
+-- an fd held for the worker's lifetime would make the volume's umount
+-- fail. Not in init_by_lua (the master): a connection inherited across
+-- fork() is unsafe in SQLite, so the master's open/close stays real.
+--
+-- Sharing is safe because query() and exec() never yield: each statement
+-- is prepared, stepped and finalized inside one FFI call sequence, so
+-- coroutines of the same worker can't interleave inside one, and no read
+-- snapshot outlives a statement. Explicit transactions must not span a
+-- yield (cosocket, ngx.sleep, helper pipe); close() rolls back one left
+-- open so it can't leak into the next request.
+local SHARED_PREFIX = "/usr/local/flynas/"
+local shared = {}
+
+local function shareable(path)
+    if path:sub(1, #SHARED_PREFIX) ~= SHARED_PREFIX then
+        return false
+    end
+    if type(ngx) ~= "table" or type(ngx.get_phase) ~= "function" then
+        return false   -- standalone luajit, or a thread-pool VM
+    end
+    local ok, phase = pcall(ngx.get_phase)
+    return ok and phase ~= nil and phase ~= "init"
+end
+
+function _M.open(path)
+    if not shareable(path) then
+        return open_conn(path)
+    end
+    local c = shared[path]
+    if c and c._h[0] ~= nil then
+        return c
+    end
+    local err
+    c, err = open_conn(path)
+    if not c then
+        return nil, err
+    end
+    c._shared = true
+    shared[path] = c
+    return c
+end
+
 -- close() and the finalizer share handle[0]: closing must clear it, or
 -- the finalizer closes the same pointer again later. By then malloc has
 -- usually handed that address to a newer connection, which gets closed
 -- under its owner (SQLITE_MISUSE, then a NULL read in worker 0 every few
 -- hours: the monitor timer opens and closes a connection every 10 s).
 function _M:close()
+    if self._shared then
+        if self._h[0] ~= nil and lib.sqlite3_get_autocommit(self._h[0]) == 0 then
+            self:exec("ROLLBACK")
+        end
+        return
+    end
     local h = self._h
     if h[0] ~= nil then
         lib.sqlite3_close(h[0])

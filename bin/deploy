@@ -71,12 +71,14 @@ else
     echo "WARNING: flcrypt build failed"
 fi
 # libblake3.so for Drive uploads (ffi.load("blake3")); rebuilt only when the
-# vendored sources are newer. Drive scratch root for development.
+# vendored sources are newer.
 if [ ! -f /usr/local/lib/libblake3.so ] || \
    [ -n "$(find /usr/local/flynas/src/blake3 -newer /usr/local/lib/libblake3.so -name "*.[ch]")" ]; then
     sh /usr/local/flynas/src/blake3/build.sh /usr/local/lib/libblake3.so || echo "WARNING: libblake3 build failed"
 fi
-install -d -o www -g flynas -m 2770 /var/db/flynas-drive
+# thread_pool / TLS 1.3 includes that depend on the nginx build, default
+# drive.conf, Drive scratch root /var/db/flynas-drive
+sh /usr/local/flynas/scripts/nginx-features.sh || echo "WARNING: nginx-features.sh failed"
 '
 
 if [ "$restart" -eq 1 ]; then

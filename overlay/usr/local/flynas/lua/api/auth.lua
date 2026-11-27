@@ -303,7 +303,8 @@ end
 
 -- GET /api/session
 function _M.session()
-    local user = auth.require_session()
+    -- the router has already looked the session up (ngx.ctx.user)
+    local user = ngx.ctx.user or auth.require_session()
     if not user then
         return
     end

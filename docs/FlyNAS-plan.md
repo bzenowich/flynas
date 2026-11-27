@@ -1045,6 +1045,25 @@ any app work. If cloud-init fights on Alpine, fall back per the caveat above.
 
 ## Progress Log
 
+- **2026-11-27 (later)**: **API latency and TLS cost on the Pi** (details:
+  `docs/drive.md` §5).
+  - Cheap admin GETs took 27 ms p50 on an idle Pi. Measured cause: no worker
+    kept a SQLite connection, so every request was the last to close
+    `flynas.db` and SQLite deleted and recreated `-wal`/`-shm` on the SD card
+    (open 8 ms p50 / 53 ms p90, close 3 ms; the query is 0.1 ms).
+    `util/db.lua` now hands each worker one shared connection for databases
+    under `/usr/local/flynas/` (not in the master, not for data-volume DBs,
+    whose umount it would block); `close()` keeps it. `/api/session` 25.9 →
+    1.7 ms p50, 163 → 2.8 ms p99 on the Pi; 12.5 → 4.5 ms on h2dev (tunnel
+    floor 3.9). `synchronous` stays FULL (security state).
+  - TLS: `ssl_prefer_server_ciphers on`, ChaCha20-Poly1305 first for TLS 1.2
+    and 1.3. The Pi's nginx uses LibreSSL (1.3 names go in `ssl_ciphers`),
+    h2dev's OpenSSL 3 (`ssl_conf_command Ciphersuites` in a generated
+    `tls-openssl.conf`). nginx CPU per uploaded MB 74-87 → 46-53 ms,
+    upload 21-29 → 34-35 MB/s with 8 clients.
+  - `scripts/nginx-features.sh` (install.sh, bin/deploy) writes
+    `drive-threads.conf` / `tls-openssl.conf` / a default `drive.conf` to
+    match the nginx build; install.sh builds libblake3 on x86_64.
 - **2026-11-27**: **VMs come back after a host reboot.** Before this, nothing
   started a VM at boot, the DB still said `running`, the NAT bridge (toggle
   state was never stored) stayed down, and a hard `SIGTERM` at shutdown was a
