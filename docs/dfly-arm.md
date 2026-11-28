@@ -2499,6 +2499,29 @@ the AOR libc deployed.** The details and before/after table are in
   and da1, which hold the live array. Use `tools/hwperf/integ2s9.sh`
   instead.
 
+**Progress 9d (2026-11-27): hw-audit follow-ups; Pi kernel #28 promoted.**
+Details in `docs/hw-audit.md` §12. The fork commits are `5b5c263adf` +
+`ac54315eb9` (pf leaves TCP/UDP checksums to the NIC), `ad0e4bb2c7` (uas
+status buffer 512 bytes) and `bc2e630a5c` (MI `bus_dmamap_sync_range`,
+xhci ranged TRB/event syncs).
+
+- **nginx:** already uses the AOR libc dynamically. CPU per MB is −6%
+  on HTTPS upload and −17% on download (`docs/drive.md` §6.3).
+- **UAS edge bounces:** from 22k/s to 3/s.
+- **pf:** `in_cksum` is gone from the TX profile (9.4% of samples
+  before). The NAT, rdr and guest traffic were verified.
+- **xhci ranged syncs:** they did not explain the 32-stream 4K loss,
+  whose cause is still open. 31 tags were not better everywhere, so
+  the depth stays 7 and streams stay 8.
+- **FAT images:**
+  - `kernel8.img` = `kernel8-good.img` = #28
+  - `kernel8-prev.img` = #26
+  - `kernel8-good-17.img` = #17
+- **Verification:** RAID6 suite 647/0 on s1, then @VBLK recreated and
+  restored with a checksum compare. FlyNAS, seafpi, 0 uas resets and
+  ~117 MB/s all check out. The x86_64 quickkernel builds; boottest was
+  not run.
+
 ### Effort summary
 
 | Phase | Weeks |

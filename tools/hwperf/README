@@ -10,6 +10,10 @@ Pi side (run over ssh, Pi lock held):
   pct.sh N S     kern.pctrack snapshots for S seconds into /root/hwb/pct.N
   integ2s9.sh    /root/integ2.sh retargeted to da0s9/da1s9 (the original
                  writes whole disks and would destroy the live array)
+  rio SECS THREADS WRITE_PCT BS[,BS..] DEV..
+                 random I/O load (no fio on the Pi); build on the host with
+                 tools/host/ubin/cc -O2 -static -o rio rio.c -lpthread and
+                 copy to /root/hwb.  Writes destroy data: s9 slices only
 Host side:
   net.sh         E1 network: nativeload.py S/G x4 and x1 against nativesrv
   cpu.py LOG     per-phase CPU % and counter deltas from snap lines

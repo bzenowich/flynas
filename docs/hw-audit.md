@@ -816,3 +816,117 @@ it lost 15-20% of 4K IOPS (17.6-19.7k) and nearly doubled 1M-read CPU
 - **x86_64 check: pending.** h2dev was not running. The MI changes are
   `sys/bus_dma.h`, `usb_busdma.c`, `uas.c`, `xhci.h` and `icrc32.c`. x86
   busdma ignores the new flag, and the CRC code is under `__aarch64__`.
+
+## 12. Follow-ups (2026-11-27, Pi kernels #27 and #28)
+
+Four follow-ups to §11, from the "hwperf2" agent: the nginx libc, xhci
+ranged syncs with a retest of 31 UAS tags, pf and TX checksum offload,
+and the UAS status buffer. #27 was a test kernel (`USB_MAX_EP_STREAMS`
+32). **#28 is the result** (streams 8, everything else from #27) and is
+`kernel8.img` and, since the suite passed, also `kernel8-good.img`;
+`kernel8-prev.img` is #26 and #17 is kept as `kernel8-good-17.img`. Benchmarks ran on the s9 slices only.
+`tools/hwperf/rio.c` is new: a random-I/O load generator (the Pi has no
+fio), threads per device, a mix of block sizes and a write percentage.
+
+**1. nginx and the AOR libc.** nginx links libc dynamically, so it has
+used the AOR libc since the §11 swap; no relink was needed (§11's "the
+static nginx does not use it" was wrong). Measured with the stock libc
+through `LD_LIBRARY_PATH` against the AOR one: nginx CPU per MB −6% on
+HTTPS upload (37.8 → 35.5 ms/MB) and −17% on download (11.5 → 9.5).
+Details in `docs/drive.md` §6.3. The static `flynas-helper` and
+`flcrypt` were relinked and deployed.
+
+**2. xhci ranged TRB syncs.** New MI call `bus_dmamap_sync_range(tag,
+map, off, len, op)` in `sys/bus_dma.h` (arm64 implements it in
+`busdma_machdep.c`; elsewhere, and for maps with bounce pages or with
+`hw.busdma.debug` set, it is the whole-map sync), and
+`usb_pc_cpu_flush_range()` / `usb_pc_cpu_invalidate_range()`.
+`xhci_transfer_insert()` now cleans only the link TRB it wrote in the
+last TD and ring entries i..inext of the stream (at most 4 TRBs, which
+never cross the stream's hard-coded link TRB, so ring wrap needs no
+special case). `xhci_interrupt_poll()` invalidates the event TRBs one
+64-byte group at a time as it reaches them, instead of the whole
+event + command area per interrupt. `hw.usb.xhci.ranged_sync=0` brings
+back the old whole-ring syncs, for A/B tests. mpt's private
+`bus_dmamap_sync_range` macro was dropped for the MI one. Fork commits
+`bc2e630a5c` (busdma, xhci), `5b5c263adf` + `ac54315eb9` (pf) and
+`ad0e4bb2c7` (uas).
+
+- **The ranged syncs did not recover the 32-stream 4K loss, so the
+  §11 guess was wrong.** On #27 (32 streams), `ab.sh` 4K reads gave
+  19.7-20.5k IOPS with ranged syncs on or off, at 7 or 31 tags, against
+  22.3k on #26 and 23.3k on #28 (8 streams). CPU was the same (52-53%)
+  either way. A pctrack profile shows the xhci syncs well under 2% of
+  samples. Even at 7 tags, 32 streams cost 2-6% in `rio` 4K. The cause
+  is still open; the stream context array (32 entries vs 8) on the
+  VL805 is the next suspect, not CPU.
+- **31 tags against 7 under heavy load (#27, 4 disks unless noted, 15 s
+  each, IOPS / MB/s):**
+
+| load | 7 tags | 31 tags |
+|---|---|---|
+| 4K random read, 16 threads per disk | 21.3k | 18.0k |
+| 4K, 32 per disk | 21.9k | 17.4k |
+| 4K, 64 per disk | 20.4k | 19.8k |
+| 4K/64K mix, read, 32 per disk | 252 MB/s | 280 MB/s |
+| 4K/64K mix, 30% writes, 32 per disk | 285 MB/s | 293 MB/s |
+| 4K/64K mix, 30% writes, 64 per disk | 245 MB/s | 293 MB/s |
+| 64K random read, 32 per disk | 310 MB/s | 328 MB/s |
+| 4K, one disk, 32 threads | 16.8k | 18.1k |
+
+  31 tags help the mixed and 64K loads (+3 to +20%) and a single busy
+  disk, but lose 3-20% on 4-disk 4K reads. Not better everywhere, so
+  **the default stays 7 and `USB_MAX_EP_STREAMS` stays 8** (#28).
+  Stability at 31 tags was fine: 0 uas resets, 0 stream resets, and
+  `integ2s9.sh` 16/16 on #27.
+- **#28 (8 streams, 7 tags) against #26, same `rio` loads:** 4K
+  22.7/23.5/22.8k against 22.1/22.0/21.8k; mixed read 278 against 285;
+  mixed with writes 291/289 against 194/257 (the #26 write runs varied a
+  lot); 64K 329 against 329; one disk 14.7k against 14.5k. The 4K gain
+  is likely item 4.
+
+**3. pf keeps TX checksum offload.** `pf_check_out()` no longer
+computes every delayed TCP/UDP checksum in software. `ip_output()` runs
+the pfil hooks before its own software fallback, so an unchanged packet
+can keep `CSUM_DELAY_DATA` for the NIC (genet). For a rewritten packet
+the field holds the uncomplemented pseudo-header sum, which pf's
+incremental fixups would corrupt. So `pf_test()` saves the field and
+the addresses before any rule runs, and on PASS writes back the saved
+sum adjusted for the address change only (`pf_dcsum_restore`). Ports,
+sequence numbers and options are in the part the NIC sums, so they
+need no fixup. `pf_check_proto_cksum()` treats a
+locally sent packet with a pending checksum as valid. VM traffic is
+unaffected: nvmm's vio fills in guest checksums, so forwarded and NAT'd
+packets never carry `CSUM_DELAY_DATA`. That is why no VM-NAT TX
+measurement was made.
+
+- TX profile (4 streams, Pi → host): `asm_ones32` + `in_cksum*` went
+  from 9.4% of samples on #26 to 0 on #28.
+- Whole-Pi CPU at 117 MB/s varies by ±5 points between runs. TX1: 39.6%
+  on #26 (38-42% in §11); 29.5, 31.5, 38.4, 30.7 and one 44.6% on
+  #27/#28. TX x4: 34.6% on #26; 33.6-37.0% on #27/#28. Host
+  `TcpInCsumErrors` stayed 0.
+- Verified on #27 and #28: :20001 302, :21001/protocol-version 200,
+  a Seafile load through the rdr (4 clients, 30 s, 0 errors, 17 MB/s up
+  and 23 MB/s down), and guest wget out over HTTP and HTTPS plus DNS
+  through the NAT.
+
+**4. UAS status buffer padded.** `UAS_STATUS_SIZE` went from 272 bytes
+to 512 (the largest IU is still 272). kmalloc aligns power-of-two sizes
+to themselves, so the buffer owns whole cache lines.
+`hw.busdma.edge_bounces` during 4-disk 4K reads went from 22,272/s (one
+272-byte bounce per I/O) on #26 to 3/s on #27/#28.
+
+**Also seen:** `dev.bcmmbox.0.throttled` reads 0x50000 (under-voltage
+and throttling since boot) right after every boot, and it did not
+change during the 4-disk runs. No resets.
+
+**Verification of #28.** ssh, FlyNAS 200, r6pi mounted, seafpi
+autostart (:20001 302, :21001 200), 7 tags, 0 uas resets, net
+116-117 MB/s, `integ2s9.sh` 16/16. RAID6 suite on the s1 slices:
+**647 pass, 0 fail** (same as #17). Afterwards @VBLK was recreated and
+restored from `/vm/r6pi-backup` (rsync `--checksum` compare: no
+differences). The x86_64 `quickkernel` (X86_64_GENERIC, gcc 8) builds;
+it needed `dc` zero-initialized in `pf_test()` for gcc 8's
+maybe-uninitialized check (#28 itself has the uninitialized but
+equivalent code). The x86 boot test was not run.

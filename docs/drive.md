@@ -446,3 +446,39 @@ don't need it:
 nginx is the only hot TLS consumer, and it now has its own OpenSSL. If ssh
 throughput matters later, the lever is in OpenSSH (a NEON ChaCha20 in its
 `chacha.c`), not in libcrypto.
+
+### 6.3 nginx on the AOR libc (2026-11-27, kernel #26)
+
+The Pi's nginx (`/usr/local/nginx/sbin/nginx`) links OpenSSL statically
+but libc **dynamically** (`/lib/libc.so.8`), so the arm64-optimized-routines
+libc swapped in at Progress 9c (hw-audit.md §11 item 3) already reached
+it at the next restart: no relink was needed. To measure it, nginx was run
+once against the stock copy (`LD_LIBRARY_PATH` pointing at a directory
+holding `libc.so.8.pre-aor` as `libc.so.8`; `/etc/libmap.conf` keyed on the
+nginx path made every libc symbol "not found" and was dropped), then
+restarted normally.
+
+Same method as §6.1: `tools/drive/bench.sh` upload (8 tus clients, 64 MB
+files, 8 MB PATCHes) and 4 parallel GETs of a 64 MB Drive file for 40 s,
+nginx CPU from `lsprof.sh`; seafpi's qemu at 58-79% of a CPU.
+
+| run | upload MB/s | nginx CPU | ms/MB | download MB/s | nginx CPU | ms/MB |
+|---|---|---|---|---|---|---|
+| stock libc #1 | 47.6 | 180% | 37.9 | 104.7 | 127% | 12.1 |
+| stock libc #2 | 47.1 | 178% | 37.8 | 108.4 | 120% | 11.0 |
+| AOR libc #1 | 47.4 | 166% | 35.0 | 98.3 | 95% | 9.6 |
+| AOR libc #2 | 45.8 | 165% | 36.1 | 109.4 | 104% | 9.5 |
+
+The AOR libc saves about 6% of nginx CPU per MB on upload and about 17%
+on download (the response path is memcpy-heavy: Lua strings, the
+OpenSSL record buffers). Upload throughput is now 46-48 MB/s on #26
+against 31-37 MB/s on #17 in §6.1, from the kernel work in hw-audit.md
+§11 (busdma, genet), not the libc.
+
+The two static runtime binaries, `flynas-helper` and `flcrypt`, were
+relinked against the sysroot's AOR `libc.a` (`ONLY=helper
+bin/arm-flynas-runtime`) and deployed; the old copies are in
+`/root/libc-nginx-bak-20261127/` on the Pi. Everything else in the
+runtime (luajit, sqlite3, dnsmasq, openssl3) is dynamic. After the
+change: FlyNAS 200, `tools/drive/test-drive.sh pi` 22/0,
+`tools/uitest/test-pi.mjs` all OK, seafpi :20001 302.
