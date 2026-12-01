@@ -39,7 +39,7 @@ local SALT_LEN = 16
 local _M = {}
 
 local function random_bytes(n)
-    local f = io.open("/dev/urandom", "rb")
+    local f = assert(io.open("/dev/urandom", "rb"))
     local bytes = f:read(n)
     f:close()
     return bytes

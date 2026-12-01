@@ -26,16 +26,19 @@ local BRIDGE_ISSUER = "http://" .. BRIDGE_HOST .. "/api/oidc"
 
 local _M = {}
 
+---Open the FlyNAS database, or answer 500 and end the request.
+---@return util.db.conn
 local function open_db()
     local conn = db.open(DB_PATH)
     if not conn then
         json.response({ error = "internal error" }, 500)
     end
+    ---@cast conn util.db.conn -- json.response() ends the request (ngx.exit)
     return conn
 end
 
 local function rand_hex(n)
-    local f = io.open("/dev/urandom", "rb")
+    local f = assert(io.open("/dev/urandom", "rb"))
     local b = f:read(n)
     f:close()
     local h = {}

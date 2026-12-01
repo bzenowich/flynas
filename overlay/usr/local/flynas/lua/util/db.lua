@@ -46,6 +46,11 @@ local SQLITE_TRANSIENT = ffi.cast("void(*)(void*)", -1)
 
 local lib = ffi.load("sqlite3")
 
+---A SQLite connection (one per database per worker when shareable).
+---@class util.db.conn
+---@field _db ffi.cdata* sqlite3*
+---@field _h ffi.cdata* sqlite3*[1], shared with the finalizer
+---@field _shared boolean?
 local _M = {}
 local mt = { __index = _M }
 
@@ -119,6 +124,10 @@ local function shareable(path)
     return ok and phase ~= nil and phase ~= "init"
 end
 
+---Open (or reuse this worker's shared) connection to the database at `path`.
+---@param path string
+---@return util.db.conn? conn
+---@return string? err
 function _M.open(path)
     if not shareable(path) then
         return open_conn(path)
@@ -193,6 +202,11 @@ local function bind_params(stmt, params, n)
     end
 end
 
+---Run `sql` with `...` bound to its `?` parameters.
+---@param sql string
+---@param ... any
+---@return table[]? rows one table per row, keyed by column name
+---@return string? err
 function _M:query(sql, ...)
     local stmt = ffi.new("sqlite3_stmt*[1]")
     local rc = lib.sqlite3_prepare_v2(self._db, sql, #sql, stmt, nil)
@@ -243,6 +257,11 @@ function _M:query(sql, ...)
     return rows
 end
 
+---Like query(), but return only the first row (nil when there is none).
+---@param sql string
+---@param ... any
+---@return table? row
+---@return string? err
 function _M:query_one(sql, ...)
     local rows, err = self:query(sql, ...)
     if not rows then

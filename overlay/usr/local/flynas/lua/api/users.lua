@@ -57,7 +57,7 @@ function _M.create(body)
     end
 
     -- Generate random password for system account
-    local f = io.open("/dev/urandom", "rb")
+    local f = assert(io.open("/dev/urandom", "rb"))
     local bytes = f:read(15)
     f:close()
     local sys_password = ngx.encode_base64(bytes)
@@ -363,7 +363,7 @@ function _M.keypair(user_id, body)
     end
 
     -- Random temp path so concurrent requests can't collide
-    local f = io.open("/dev/urandom", "rb")
+    local f = assert(io.open("/dev/urandom", "rb"))
     local rnd = f:read(8)
     f:close()
     local hex = rnd:gsub(".", function(c) return string.format("%02x", c:byte()) end)

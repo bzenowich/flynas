@@ -55,6 +55,11 @@ local function tus_headers()
     ngx.header["Cache-Control"] = "no-store"
 end
 
+---Send a JSON error and end the request. ngx.exit() does not return in a
+---request phase; `any` lets `return fail(...)` stand in for any result.
+---@param status integer
+---@param msg string
+---@return any
 local function fail(status, msg)
     tus_headers()
     ngx.status = status
@@ -71,7 +76,7 @@ local function json_out(obj, status)
 end
 
 local function new_id()
-    local f = io.open("/dev/urandom", "rb")
+    local f = assert(io.open("/dev/urandom", "rb"))
     local b = f:read(16)
     f:close()
     return (b:gsub(".", function(c) return string.format("%02x", c:byte()) end))
@@ -183,6 +188,8 @@ local function tus_create(user)
     return ngx.exit(201)
 end
 
+---The caller's upload row, or end the request (fail() calls ngx.exit).
+---@return table up
 local function get_own_upload(id, user)
     local up, err = st("get_upload", id)
     if up == nil then

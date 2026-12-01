@@ -1,0 +1,15 @@
+{
+  "$schema": "https://raw.githubusercontent.com/LuaLS/vscode-lua/master/setting/schema.json",
+  "runtime.version": "LuaJIT",
+  "runtime.path": ["?.lua", "?/init.lua"],
+  "workspace.library": [
+    "types",
+    "tools/luals/defs/openresty/library"
+  ],
+  "workspace.ignoreDir": [".git", "tools", "attic", "ui", "logs", "mnt"],
+  "workspace.checkThirdParty": false,
+  "diagnostics.globals": ["ngx", "ndk"],
+  "diagnostics.libraryFiles": "Disable",
+  "type.weakNilCheck": false,
+  "type.weakUnionCheck": false
+}

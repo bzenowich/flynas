@@ -8,7 +8,7 @@ A NAS appliance on DragonFlyBSD (HAMMER2 + web UI). Backend is OpenResty
 `overlay/usr/local/flynas/conf/` (one-line `require(...)` calls only),
 modules in `overlay/usr/local/flynas/lua/` with LuaCATS annotations,
 `---@meta` type definitions in repo-root `types/` (never deployed),
-checked by lua-language-server in `bin/check`. Hot loops are C in
+checked by lua-language-server in `bin/check` (config `.luarc.json`). Hot loops are C in
 `overlay/usr/local/flynas/src/`, called through the FFI.
 
 ## Dev VM: h2dev
@@ -44,7 +44,7 @@ Use these instead of ad-hoc ssh/scp:
 | Command | What |
 |---|---|
 | `bin/exec [cmd]` | Run a command on h2dev (sh-wrapped), or open a shell |
-| `bin/check` | Lint all overlay Lua against the VM's LuaJIT (pre-deploy) |
+| `bin/check [--types]` | Type-check the Lua with lua-language-server on the host (any warning fails; install it with `tools/luals/install.sh`), then syntax-check every overlay Lua file with the VM's LuaJIT (pre-deploy). `--types`: the LuaLS step only, no VM |
 | `bin/deploy [--restart] [--no-check]` | rsync overlay → rebuild setuid helper → reload + health-check |
 | `bin/logs {flynas\|master\|access\|vm <name>\|console} [-f]` | Tail the right log |
 | `bin/vm {status\|wait\|reset\|reboot\|coldboot\|stop\|save\|load\|snapshots\|console\|attach\|log}` | Control h2dev via the hammer2-raid6 harness (anything else is passed through to its `vmctl.sh`) |

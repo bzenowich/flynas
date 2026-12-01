@@ -60,7 +60,7 @@ function _M.base32_encode(input)
 end
 
 function _M.generate_secret()
-    local f = io.open("/dev/urandom", "rb")
+    local f = assert(io.open("/dev/urandom", "rb"))
     local bytes = f:read(20)
     f:close()
     return _M.base32_encode(bytes)

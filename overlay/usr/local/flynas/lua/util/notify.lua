@@ -6,6 +6,13 @@ local smtp = require("util.smtp")
 
 local _M = {}
 
+---Split an http(s) URL. All four values are nil when it isn't one, so
+---callers check `scheme` and then cast the rest.
+---@param url string
+---@return string? scheme
+---@return string? host
+---@return number? port
+---@return string? path
 local function parse_url(url)
     local scheme, rest = url:match("^(https?)://(.+)$")
     if not scheme then return nil end
@@ -22,6 +29,9 @@ end
 local function post_webhook(url, payload)
     local scheme, host, port, path = parse_url(url)
     if not scheme then return nil, "invalid webhook URL" end
+    ---@cast host string
+    ---@cast port number
+    ---@cast path string
     local sock = ngx.socket.tcp()
     sock:settimeout(10000)
     local ok, err = sock:connect(host, port)

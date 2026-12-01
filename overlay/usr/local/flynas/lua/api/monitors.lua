@@ -8,11 +8,14 @@ local _M = {}
 local VALID_TYPES = { http = true, tcp = true, ping = true, dns = true, keyword = true }
 local VALID_CHAN_TYPES = { email = true, webhook = true }
 
+---Open the FlyNAS database, or answer 500 and end the request.
+---@return util.db.conn
 local function open_db()
     local conn = db.open(DB_PATH)
     if not conn then
         json.response({ error = "internal error" }, 500)
     end
+    ---@cast conn util.db.conn -- json.response() ends the request (ngx.exit)
     return conn
 end
 

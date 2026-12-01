@@ -126,8 +126,9 @@ function _M.send(config, to, subject, body)
         "Content-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n.\r\n",
         config.from, to, subject, body
     )
-    ok, err = sock:send(message)
-    if not ok then
+    local sent
+    sent, err = sock:send(message)
+    if not sent then
         sock:close()
         return nil, "send message failed: " .. err
     end

@@ -30,7 +30,7 @@ end
 local TMP_DIR = "/usr/local/flynas/run"
 
 local function rand_suffix()
-    local f = io.open("/dev/urandom", "rb")
+    local f = assert(io.open("/dev/urandom", "rb"))
     local b = f:read(8)
     f:close()
     local h = {}
@@ -94,8 +94,8 @@ local function rsa_verify(signing_input, sig, pub_path)
     local base = TMP_DIR .. "/jwt-" .. rand_suffix()
     local in_path, sig_path = base .. ".in", base .. ".sig"
 
-    local f = io.open(in_path, "wb"); f:write(signing_input); f:close()
-    local sf = io.open(sig_path, "wb"); sf:write(sig); sf:close()
+    local f = assert(io.open(in_path, "wb")); f:write(signing_input); f:close()
+    local sf = assert(io.open(sig_path, "wb")); sf:write(sig); sf:close()
 
     local cmd = string.format(
         "openssl dgst -sha256 -verify %q -signature %q %q 2>&1",

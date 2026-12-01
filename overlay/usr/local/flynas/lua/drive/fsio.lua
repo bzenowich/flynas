@@ -53,9 +53,9 @@ local SEEK_SET, SEEK_END = 0, 2
 local EINTR, ENOENT, EEXIST = 4, 2, 17
 
 local MAGIC = "DRB3v154"   -- BLAKE3 1.5.4 hasher layout; bump if it changes
-local HSZ = ffi.sizeof("blake3_hasher")
-local H = ffi.new("blake3_hasher")      -- scratch; no call here yields
-local ST = ffi.new("drive_upload_state")
+local HSZ = ffi.sizeof("blake3_hasher") --[[@as integer]]
+local H = ffi.new("blake3_hasher") --[[@as blake3_hasher]] -- scratch; no call here yields
+local ST = ffi.new("drive_upload_state") --[[@as drive_upload_state]]
 local OUT = ffi.new("uint8_t[32]")
 local RBUF_SZ = 1048576
 local rbuf                              -- read buffer for the recovery path

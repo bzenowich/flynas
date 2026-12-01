@@ -9,11 +9,14 @@ local CRYFS_BATCH = "/usr/local/flynas/bin/cryfs-batch"
 
 local _M = {}
 
+---Open the FlyNAS database, or answer 500 and end the request.
+---@return util.db.conn
 local function open_db()
     local conn = db.open(DB_PATH)
     if not conn then
         json.response({ error = "internal error" }, 500)
     end
+    ---@cast conn util.db.conn -- json.response() ends the request (ngx.exit)
     return conn
 end
 

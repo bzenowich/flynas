@@ -11,11 +11,14 @@ local STOP_WAIT = 60            -- seconds a Stop waits for the guest to power o
 
 local _M = {}
 
+---Open the FlyNAS database, or answer 500 and end the request.
+---@return util.db.conn
 local function open_db()
     local conn = db.open(DB_PATH)
     if not conn then
         json.response({ error = "internal error" }, 500)
     end
+    ---@cast conn util.db.conn -- json.response() ends the request (ngx.exit)
     return conn
 end
 
@@ -279,7 +282,7 @@ function _M.stop(id)
     -- button, so it is force-stopped as before.
     -- The monitor serves one client at a time and the VMs page polls it,
     -- so a busy moment is retried rather than taken as "no guest".
-    local pressed = false
+    local pressed = false ---@type boolean?
     for _ = 1, 3 do
         local st = qmp.status(vm.name)
         if st == "running" then pressed = qmp.powerdown(vm.name) and true end

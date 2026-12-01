@@ -8,7 +8,7 @@ local PENDING_TTL = 600    -- 10 minutes for pending sessions
 local _M = {}
 
 function _M.generate_token()
-    local f = io.open("/dev/urandom", "rb")
+    local f = assert(io.open("/dev/urandom", "rb"))
     local bytes = f:read(32)
     f:close()
 
@@ -20,7 +20,7 @@ function _M.generate_token()
 end
 
 function _M.generate_random_password()
-    local f = io.open("/dev/urandom", "rb")
+    local f = assert(io.open("/dev/urandom", "rb"))
     local bytes = f:read(15)
     f:close()
     return ngx.encode_base64(bytes)

@@ -9,7 +9,7 @@ local RATE_LIMIT = 3 -- max codes per 15 minutes
 local _M = {}
 
 local function generate_code()
-    local f = io.open("/dev/urandom", "rb")
+    local f = assert(io.open("/dev/urandom", "rb"))
     local bytes = f:read(4)
     f:close()
     local n = 0

@@ -545,32 +545,46 @@ for the Pi produce `/usr/local/lib/lib*.so`, which the Lua side loads with
    otherwise from our own minimal `types/ngx.lua`, covering only the calls
    we make. Either way they live in `types/`.
 
-### 7.3 Type checking in CI
+### 7.3 Type checking in CI (in place 2026-12-01)
 
 - `.luarc.json` at the repo root:
   - `runtime.version = "LuaJIT"`;
-  - `workspace.library = ["types"]`;
-  - `diagnostics.globals` for the few nginx-provided globals (`ngx`, `ndk`);
-  - strict checks on for nil and type mismatches.
-- The check, run by `bin/check` (and therefore by `bin/deploy` before it
-  ships anything) and by CI:
+  - `workspace.library = ["types", "tools/luals/defs/openresty/library"]`;
+  - `diagnostics.globals` for the nginx-provided globals (`ngx`, `ndk`);
+  - `workspace.ignoreDir` keeps it to our Lua (not `tools/`, `ui/`, `attic/`);
+  - nil and type-mismatch checks at their default (strict) level.
+- `tools/luals/install.sh` installs the pinned LuaLS (3.19.2) and the
+  pinned LuaCATS/openresty definitions into `tools/luals/` (gitignored),
+  verifying each download's sha256. The OpenResty definitions carry no
+  licence file, so they are fetched, not vendored into `types/`. Bumping
+  either pin is a commit to that script.
+- `bin/check` runs the type check first, from the repo root so the
+  relative library paths resolve:
   ```sh
-  lua-language-server --check overlay/usr/local/flynas/lua \
-      --configpath="$PWD/.luarc.json" --checklevel=Warning
+  lua-language-server --check . --configpath="$PWD/.luarc.json" \
+      --checklevel=Warning --check_format=json --logpath=...
   ```
-  It fails on any warning. Pin the LuaLS version in CI so that a new
-  release can't change results without a commit.
-- `luajit -bl` over the same files stays as the syntax check, because it
-  uses the exact parser OpenResty runs.
-- Adoption is incremental. Unannotated code type-checks as `any`, so the
-  check can be turned on with the current tree, and annotations added
-  module by module, starting with `drive/*` and `util/db.lua`.
+  It fails on any warning and prints them as `file:line: [code] message`.
+  `bin/check --types` runs only this step and needs no VM; that is the CI
+  entry point. `bin/deploy` runs the full `bin/check` before it ships.
+- The LuaJIT syntax check on the VM stays as step 2, because it uses the
+  exact parser OpenResty runs.
+- Adoption is incremental. Unannotated code type-checks mostly as `any`, so
+  the whole tree passes today; annotations are added module by module.
 
 ### 7.4 Gaps against the target (2026-12-01)
 
-- `types/`, `.luarc.json` and the LuaLS step in `bin/check` don't exist yet,
-  and there is no CI runner. `bin/check` is the CI entry point until there
-  is one.
-- No modules carry LuaCATS annotations yet. The comments in
-  `drive/fsio.lua` already state the thread-pool contract (rule 4) in prose.
-- The FFI cdefs aren't mirrored in `types/` (rule 3).
+- No CI runner yet. `bin/check --types` is what it will run.
+- Annotated so far: `util/db.lua` (`util.db.conn`, `open`, `query`,
+  `query_one`), the `open_db()` helpers in `api/*`, `drive/api.lua`'s
+  `fail()` and `get_own_upload()`, and `parse_url()` in `util/probe.lua` /
+  `util/notify.lua`. The rest of `drive/*` (fsio's thread-pool functions,
+  rule 4) still states its contract only in prose.
+- `types/ffi.lua` mirrors the cdata the Lua side touches by field
+  (`drive_upload_state`, `blake3_hasher`, the sqlite handles), not every
+  cdef'd function (rule 3).
+- Getting the existing tree to zero warnings (224 at first run) took:
+  typing `db.open()` so `conn` isn't `nil|conn` (most of them),
+  `assert(io.open(...))` for `/dev/urandom` and jwt's temp files (an open
+  failure now raises instead of indexing nil), and `---@cast` after checks
+  LuaLS can't follow (`json.response()` / `ngx.exit()` ending the request).

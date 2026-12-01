@@ -276,7 +276,7 @@ function _M.login_verify(body)
     end
 
     -- Verify code based on auth method
-    local verified = false
+    local verified = false ---@type boolean?
     if user.totp_enabled == 1 and user.totp_secret then
         verified = totp.verify(user.totp_secret, body.code)
     elseif user.email and user.email_verified == 1 then

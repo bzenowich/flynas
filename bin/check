@@ -1,11 +1,48 @@
 #!/bin/sh
-# Pre-deploy lint: syntax-check every overlay Lua file against the VM's
-# LuaJIT (the same interpreter that runs it), so a typo surfaces here
-# instead of as an init_by_lua failure after `service flynas reload`.
+# Pre-deploy lint, two steps:
+#  1. types: lua-language-server type-checks the Lua tree on the host
+#     against types/ and the pinned OpenResty definitions (.luarc.json,
+#     docs/drive.md §7). Any warning fails. Install the pinned LuaLS with
+#     tools/luals/install.sh. `bin/check --types` runs only this step
+#     (no VM needed), as CI does.
+#  2. syntax: compile every overlay Lua file with the VM's LuaJIT (the same
+#     interpreter that runs it), so a typo surfaces here instead of as an
+#     init_by_lua failure after `service flynas reload`.
 #
 # The setuid helper (flynas-helper.c) is NOT checked here — it uses BSD-only
 # headers (getmntinfo/struct statfs) that don't compile on a Linux host. Its
 # real gate is the on-VM `cc` build in bin/deploy, which fails loudly.
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+
+LUALS="$ROOT/tools/luals/current/bin/lua-language-server"
+if [ ! -x "$LUALS" ]; then
+    echo "lua types: lua-language-server not installed; run tools/luals/install.sh" >&2
+    exit 1
+fi
+# --check is run from the repo root so .luarc.json's relative library paths
+# (types/, tools/luals/defs/) resolve; its ignoreDir limits it to our Lua.
+logs=$(mktemp -d)
+if (cd "$ROOT" && "$LUALS" --check . --configpath="$ROOT/.luarc.json" \
+        --checklevel=Warning --check_format=json --logpath="$logs" >"$logs/out" 2>&1); then
+    echo "lua types: OK"
+    rm -rf "$logs"
+else
+    echo "LUA TYPE CHECK FAILED:"
+    # check.json maps file URI -> diagnostics; print file:line: [code] message
+    python3 - "$logs/check.json" "$ROOT" <<'PY' || tail -n 5 "$logs/out"
+import json, sys
+root = sys.argv[2] + "/"
+for uri, ds in sorted(json.load(open(sys.argv[1])).items()):
+    path = uri.replace("file://", "").replace(root, "")
+    for d in sorted(ds, key=lambda d: d["range"]["start"]["line"]):
+        msg = d["message"].split("\n")[0]
+        print(f"    {path}:{d['range']['start']['line'] + 1}: [{d['code']}] {msg}")
+PY
+    rm -rf "$logs"
+    exit 1
+fi
+[ "${1:-}" = --types ] && exit 0
+
 . "$(dirname "$0")/_common.sh"
 
 # LuaJIT one-liner: read the file on stdin, compile it, throw on syntax error.

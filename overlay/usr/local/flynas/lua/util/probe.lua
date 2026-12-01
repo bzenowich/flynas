@@ -12,6 +12,13 @@ local function now_ms()
 end
 
 -- "https://host:port/path" -> scheme, host, port, path
+---Split an http(s) URL. All four values are nil when it isn't one, so
+---callers check `scheme` and then cast the rest.
+---@param url string
+---@return string? scheme
+---@return string? host
+---@return number? port
+---@return string? path
 local function parse_url(url)
     local scheme, rest = url:match("^(https?)://(.+)$")
     if not scheme then return nil end
@@ -47,6 +54,9 @@ local function check_http(target, timeout_ms, expected_status, keyword)
     if not scheme then
         return "down", 0, "invalid URL (need http:// or https://)"
     end
+    ---@cast host string
+    ---@cast port number
+    ---@cast path string
     local sock = ngx.socket.tcp()
     sock:settimeout(timeout_ms)
     local t0 = now_ms()
@@ -82,6 +92,7 @@ local function check_http(target, timeout_ms, expected_status, keyword)
         return "down", dt, "bad status line"
     end
     if want_body then
+        ---@cast body string -- want_body means body was read ("" at worst)
         if body:find(keyword, 1, true) then
             return "up", dt, "keyword found (HTTP " .. code .. ")"
         end
