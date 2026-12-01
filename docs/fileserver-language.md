@@ -1,6 +1,11 @@
 # File server language: Go vs LuaJIT/OpenResty vs Nim
 
-Status 2026-11-27. This study picks the implementation language for the
+Status 2026-11-27; **decided 2026-12-01**: the file server is built inside
+FlyNAS's existing OpenResty, in LuaJIT, with the hot loops (BLAKE3, file
+writes) in C called through the FFI, as recommended in §1. The code layout
+and type checking it follows are in `docs/drive.md` §7.
+
+This study picks the implementation language for the
 file server of the on-prem "Google Drive" facsimile: 10–50 users, a browser
 and phone web UI, a REST API, running natively on the Raspberry Pi 4
 (DragonFly arm64, 4× Cortex-A72 at 1.2 GHz, 8 GB, GbE, NEON, no SHA

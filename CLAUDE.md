@@ -4,6 +4,13 @@ A NAS appliance on DragonFlyBSD (HAMMER2 + web UI). Backend is OpenResty
 (nginx + LuaJIT) + SQLite; frontend is Clay compiled to WASM. See
 `docs/FlyNAS-plan.md` for the full plan and progress log.
 
+**Lua layout (target, `docs/drive.md` §7):** zero build: nginx config in
+`overlay/usr/local/flynas/conf/` (one-line `require(...)` calls only),
+modules in `overlay/usr/local/flynas/lua/` with LuaCATS annotations,
+`---@meta` type definitions in repo-root `types/` (never deployed),
+checked by lua-language-server in `bin/check`. Hot loops are C in
+`overlay/usr/local/flynas/src/`, called through the FFI.
+
 ## Dev VM: h2dev
 
 All development and testing runs against **h2dev**, a DragonFly 6.4 guest

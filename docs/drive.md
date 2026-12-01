@@ -6,6 +6,14 @@ on-prem "Google Drive" facsimile, inside the FlyNAS OpenResty as chosen in
 measurements on the Pi, and the answer to that study's main open risk:
 blocking file I/O in nginx workers.
 
+**Decision (2026-12-01):** the file server is built inside FlyNAS's
+existing OpenResty, in LuaJIT. The hot loops (BLAKE3 hashing, file writes)
+are C called through the FFI. There is no separate server process and no
+proxy hop. The code follows the zero-build layout in §7: nginx config,
+application modules and LuaCATS type definitions are kept apart,
+OpenResty loads the `.lua` files directly, and lua-language-server checks
+types in CI.
+
 ## 1. Design
 
 Code: `overlay/usr/local/flynas/lua/drive/` (`api.lua` routes, `fsio.lua`
@@ -482,3 +490,87 @@ bin/arm-flynas-runtime`) and deployed; the old copies are in
 runtime (luajit, sqlite3, dnsmasq, openssl3) is dynamic. After the
 change: FlyNAS 200, `tools/drive/test-drive.sh pi` 22/0,
 `tools/uitest/test-pi.mjs` all OK, seafpi :20001 302.
+
+## 7. Code layout: zero-build OpenResty, LuaCATS types checked in CI (target, 2026-12-01)
+
+The file server lives in FlyNAS's OpenResty, so its layout is FlyNAS's
+layout. The goal is **zero build** for everything except the C hot loops:
+the `.lua` files in the repo are the files nginx runs, with no compile,
+bundle or transpile step (no Teal, no Fennel, no minifier). Deploying Lua
+is copying files and `service flynas reload`. Type safety comes from
+LuaCATS annotations (`---@class`, `---@param`, `---@return`), which are
+plain Lua comments: OpenResty ignores them, and lua-language-server
+(LuaLS) checks them in CI.
+
+### 7.1 Three separate trees
+
+| Tree | Repo path | Installed at | Contains | Loaded by |
+|---|---|---|---|---|
+| nginx config | `overlay/usr/local/flynas/conf/` | `/usr/local/flynas/conf/` | `nginx.conf` and its includes (`drive-threads.conf`, `tls-*.conf`, …) | nginx |
+| Application modules | `overlay/usr/local/flynas/lua/` | `/usr/local/flynas/lua/` | every module (`auth`, `router`, `api.*`, `util.*`, `drive.*`), annotated with LuaCATS | `lua_package_path` (`/usr/local/flynas/lua/?.lua`) |
+| Type definitions | `types/` (repo root, outside `overlay/`) | **not installed** | `---@meta` files only: OpenResty/ngx_lua APIs we use, LuaJIT `ffi` cdata types, shared record shapes | LuaLS only, via `.luarc.json` `workspace.library` |
+
+The C hot loops stay in `overlay/usr/local/flynas/src/` (`blake3/`, and
+any later ones such as zip or thumbnails). They are the only part with a
+build step: `bin/deploy` on h2dev and `ONLY=blake3 bin/arm-flynas-runtime`
+for the Pi produce `/usr/local/lib/lib*.so`, which the Lua side loads with
+`ffi.load`.
+
+### 7.2 Rules
+
+1. **nginx config holds no logic.** A `*_by_lua_block` is a single line
+   that calls a module: `content_by_lua_block { require("drive.api").handle() }`.
+   Anything longer goes in a module, so that LuaLS sees and checks it. The
+   current `*_by_lua_file` entry points (`init.lua`, `router.lua`,
+   `monitor_worker.lua`) are modules on the package path and follow the
+   same rule; moving them to `require(...)` one-liners is optional.
+2. **Modules are plain files under `lua/`, named by their `require` path**
+   (`lua/drive/fsio.lua` is `drive.fsio`). No path tricks, no `package.loaded`
+   patching, no code generation. One module returns one table.
+3. **Each FFI binding has one owner module** with the `ffi.cdef` and the
+   `ffi.load` (today `drive/fsio.lua` owns BLAKE3 and `write(2)`;
+   `util/db.lua` owns SQLite). Its cdata types are described once in
+   `types/` (e.g. `---@class blake3_hasher: ffi.cdata*`), so that callers
+   see typed values rather than `any`.
+4. **Thread-pool functions are typed by what they may take.** Functions run
+   through `ngx.run_worker_thread` (`drive/fsio.lua`, `drive/store.lua`) take
+   and return only strings, numbers, booleans and nil (§1.3). Their
+   annotations say so, and they must not touch `ngx.*`.
+5. **`types/` is never on `lua_package_path` and never deployed.** It only
+   describes; it never runs. A `---@meta` file that is accidentally
+   `require`d would return nothing useful, so it must not be reachable.
+6. **Third-party APIs are described, not vendored.** For `ngx.*`, `ndk`,
+   `cjson` and the `resty.*` libraries we use, the definitions come from a
+   pinned copy of a maintained OpenResty LuaCATS definition set if one fits,
+   otherwise from our own minimal `types/ngx.lua`, covering only the calls
+   we make. Either way they live in `types/`.
+
+### 7.3 Type checking in CI
+
+- `.luarc.json` at the repo root:
+  - `runtime.version = "LuaJIT"`;
+  - `workspace.library = ["types"]`;
+  - `diagnostics.globals` for the few nginx-provided globals (`ngx`, `ndk`);
+  - strict checks on for nil and type mismatches.
+- The check, run by `bin/check` (and therefore by `bin/deploy` before it
+  ships anything) and by CI:
+  ```sh
+  lua-language-server --check overlay/usr/local/flynas/lua \
+      --configpath="$PWD/.luarc.json" --checklevel=Warning
+  ```
+  It fails on any warning. Pin the LuaLS version in CI so that a new
+  release can't change results without a commit.
+- `luajit -bl` over the same files stays as the syntax check, because it
+  uses the exact parser OpenResty runs.
+- Adoption is incremental. Unannotated code type-checks as `any`, so the
+  check can be turned on with the current tree, and annotations added
+  module by module, starting with `drive/*` and `util/db.lua`.
+
+### 7.4 Gaps against the target (2026-12-01)
+
+- `types/`, `.luarc.json` and the LuaLS step in `bin/check` don't exist yet,
+  and there is no CI runner. `bin/check` is the CI entry point until there
+  is one.
+- No modules carry LuaCATS annotations yet. The comments in
+  `drive/fsio.lua` already state the thread-pool contract (rule 4) in prose.
+- The FFI cdefs aren't mirrored in `types/` (rule 3).
