@@ -25,6 +25,10 @@ ffi.cdef[[
     int64_t sqlite3_column_int64(sqlite3_stmt *stmt, int N);
     double sqlite3_column_double(sqlite3_stmt *stmt, int N);
     const char *sqlite3_column_text(sqlite3_stmt *stmt, int N);
+    const void *sqlite3_column_blob(sqlite3_stmt *stmt, int N);
+    int sqlite3_column_bytes(sqlite3_stmt *stmt, int N);
+    int sqlite3_bind_blob(sqlite3_stmt *stmt, int idx,
+        const void *value, int n, void(*)(void*));
 
     int sqlite3_bind_text(sqlite3_stmt *stmt, int idx,
         const char *value, int n, void(*)(void*));
@@ -41,6 +45,7 @@ local SQLITE_DONE = 101
 local SQLITE_INTEGER = 1
 local SQLITE_FLOAT = 2
 local SQLITE_TEXT = 3
+local SQLITE_BLOB = 4
 local SQLITE_NULL = 5
 local SQLITE_TRANSIENT = ffi.cast("void(*)(void*)", -1)
 
@@ -186,6 +191,9 @@ local function bind_params(stmt, params, n)
         local t = type(v)
         if t == "string" then
             lib.sqlite3_bind_text(stmt, i, v, #v, SQLITE_TRANSIENT)
+        elseif t == "table" and v.blob then
+            -- db.blob(s): bind as a BLOB (binary-safe; text stops at NUL on read)
+            lib.sqlite3_bind_blob(stmt, i, v.blob, #v.blob, SQLITE_TRANSIENT)
         elseif t == "number" then
             if v == math.floor(v) and v >= -2147483648 and v <= 2147483647 then
                 lib.sqlite3_bind_int(stmt, i, v)
@@ -200,6 +208,13 @@ local function bind_params(stmt, params, n)
             lib.sqlite3_bind_null(stmt, i)
         end
     end
+end
+
+---Wrap a string so query() binds it as a BLOB (read back as a Lua string).
+---@param s string
+---@return {blob: string}
+function _M.blob(s)
+    return { blob = s }
 end
 
 ---Run `sql` with `...` bound to its `?` parameters.
@@ -246,6 +261,9 @@ function _M:query(sql, ...)
                 row[name] = lib.sqlite3_column_double(stmt[0], col)
             elseif ctype == SQLITE_TEXT then
                 row[name] = ffi.string(lib.sqlite3_column_text(stmt[0], col))
+            elseif ctype == SQLITE_BLOB then
+                local nb = lib.sqlite3_column_bytes(stmt[0], col)
+                row[name] = nb > 0 and ffi.string(lib.sqlite3_column_blob(stmt[0], col), nb) or ""
             else
                 row[name] = nil
             end

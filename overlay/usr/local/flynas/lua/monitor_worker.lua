@@ -17,6 +17,12 @@ if ngx.worker.id() ~= 0 then
     return
 end
 
+-- Drive's chunk-store sweeper (drive/gc.lua), worker 0 only.
+do
+    local ok, err = pcall(function() require("drive.gc").start() end)
+    if not ok then ngx.log(ngx.ERR, "drive gc init failed: ", err) end
+end
+
 -- Boot-time VM reconciliation + autostart (also worker 0 only; a timer,
 -- so it never delays nginx start). See vm_autostart.lua.
 do

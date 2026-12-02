@@ -72,6 +72,24 @@ function Chunker:finish()
     return tonumber(lib.fastcdc_finish(self.st)) --[[@as integer]]
 end
 
+---Reset a fastcdc_state that lives inside another struct (drive/fsio.lua's
+---tus state).
+---@param st fastcdc_state
+function _M.init_state(st)
+    lib.fastcdc_init(st)
+end
+
+---Scan n bytes at p with state st: the byte count up to and including the
+---next cut, or nil when no chunk ends inside (all n bytes consumed).
+---@param st fastcdc_state
+---@param p ffi.cdata* const uint8_t *
+---@param n integer
+---@return integer?
+function _M.next_cut(st, p, n)
+    if lib.fastcdc_update(st, p, n, CUTS, 1) == 1 then return tonumber(CUTS[0]) --[[@as integer]] end
+    return nil
+end
+
 ---Packed manifest (drive-api.md §9.3): per chunk, 32 raw BLAKE3 bytes then
 ---the length as a little-endian uint32. Its BLAKE3 is the content hash.
 ---@param chunks {[1]: string, [2]: integer}[] {hex hash, length} in file order

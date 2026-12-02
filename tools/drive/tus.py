@@ -3,9 +3,10 @@
 
   tus.py test BASE TOKEN [--b3sum PATH]
       Functional test: tus create/PATCH, an interrupted PATCH and resume
-      (HEAD), offset conflict, client blake3 accepted and a wrong one
-      rejected (460), download + byte compare + BLAKE3 compare, a Range
-      request, listing, termination, delete.
+      (HEAD), offset conflict, the server's content hash (manifest of the
+      server-side FastCDC chunks) against the local one, client blake3
+      accepted and a wrong one rejected (460), download through /drive/v1
+      + byte compare, Range requests, listing, termination, delete.
 
   tus.py load BASE TOKEN [--clients 8] [--chunk 8M] [--file 64M] [--secs 60]
           [--probe /api/session,/,/api/health] [--probe-conns 4]
@@ -21,6 +22,7 @@ Certificates are not verified (FlyNAS uses a self-signed one).
 """
 import argparse, base64, hashlib, http.client, json, os, random, socket
 import ssl, subprocess, sys, threading, time, urllib.parse
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 CTX = ssl.create_default_context()
 CTX.check_hostname = False
@@ -122,8 +124,10 @@ def cmd_test(a):
     r, _ = Client(a.base, "nope").req("POST", TUS, headers={"Upload-Length": "1"})
     check(r.status == 401, "POST without a session -> 401 (%d)" % r.status)
 
+    import drivelib
+    api = drivelib.Client(a.base, cookie=a.token)
     data = random.randbytes(size(a.size))
-    n, want = len(data), b3_of(data, b3sum)
+    n, want = len(data), drivelib.manifest_hash(drivelib.chunk_bytes(data))
     name = "drive test %d é.bin" % os.getpid()
     loc, _ = c.create(name, n)
     check(loc.startswith(TUS + "/"), "create -> %s" % loc)
@@ -158,30 +162,28 @@ def cmd_test(a):
             break
         off = int(r.getheader("Upload-Offset"))
     check(off == n and r.status == 204, "resume to the end (%d bytes)" % off)
-    got = r.getheader("Drive-Blake3")
-    check(got == want, "server BLAKE3 matches b3sum (%s)" % (got or "")[:16])
+    got = r.getheader("Drive-Content-Hash")
+    check(got == want, "server content hash matches the local chunking (%s)" % (got or "")[:16])
     fid = r.getheader("Drive-File-Id")
     check(fid is not None, "file id %s" % fid)
     r, _ = c.req("HEAD", loc)
     check(r.status == 404, "finished upload is gone (HEAD -> %d)" % r.status)
 
-    r, body = c.req("GET", "/drive/api/files/%s/content" % fid, tus=False)
+    content = "/drive/v1/files/content?id=%s" % fid
+    r, body = api.raw("GET", content)
     check(r.status == 200 and hashlib.sha256(body).digest() == hashlib.sha256(data).digest(),
           "download: 200, %d bytes, identical" % len(body))
-    check(r.getheader("Drive-Blake3") == want, "download Drive-Blake3 header")
+    check(r.getheader("Drive-Content-Hash") == want, "download Drive-Content-Hash header")
     cd = r.getheader("Content-Disposition") or ""
     check(urllib.parse.quote(name, safe="") in cd or urllib.parse.quote(name) in cd,
           "Content-Disposition carries the name: %s" % cd)
-    r, body = c.req("GET", "/drive/api/files/%s/content" % fid, tus=False,
-                    headers={"Range": "bytes=1000000-1999999"})
+    r, body = api.raw("GET", content, headers={"Range": "bytes=1000000-1999999"})
     check(r.status == 206 and body == data[1000000:2000000], "Range bytes=1000000-1999999 -> 206, exact")
-    r, body = c.req("GET", "/drive/api/files/%s/content" % fid, tus=False,
-                    headers={"Range": "bytes=-100"})
+    r, body = api.raw("GET", content, headers={"Range": "bytes=-100"})
     check(r.status == 206 and body == data[-100:], "suffix Range bytes=-100 -> 206, exact")
-    r, body = c.req("GET", "/drive/api/files", tus=False)
-    files = json.loads(body)["files"]
-    check(any(str(f["id"]) == fid and f["size"] == n and f["blake3"] == want for f in files),
-          "listing has the file with size and blake3")
+    files, _ = api.list_all("/")
+    check(any(f["id"] == fid and f["size"] == n and f["content_hash"] == want for f in files),
+          "listing has the file with size and content hash")
 
     # Client-computed hash: right one accepted, wrong one rejected.
     small = random.randbytes(100000)
@@ -196,17 +198,22 @@ def cmd_test(a):
 
     _, r = c.create("empty-%d.bin" % os.getpid(), 0)
     fid3 = r.getheader("Drive-File-Id")
-    r, body = c.req("GET", "/drive/api/files/%s" % fid3, tus=False)
-    check(r.status == 200 and json.loads(body)["size"] == 0, "zero-length upload stored at creation")
+    e = api.post("files/get_metadata", {"id": fid3})
+    check(e["size"] == 0 and e["content_hash"] == drivelib.EMPTY_HASH,
+          "zero-length upload stored at creation")
     loc5, _ = c.create("terminated.bin", 1000)
     r, _ = c.req("DELETE", loc5)
     st, _ = c.head(loc5)
     check(r.status == 204 and st == 404, "termination: DELETE -> 204, then HEAD -> 404")
 
     for f in (fid, fid2, fid3):
-        r, _ = c.req("DELETE", "/drive/api/files/%s" % f, tus=False)
-    r, _ = c.req("GET", "/drive/api/files/%s" % fid, tus=False)
-    check(r.status == 404, "file deleted")
+        api.post("files/delete", {"id": f})
+    try:
+        api.post("files/get_metadata", {"id": fid})
+        gone = False
+    except drivelib.ApiError as e:
+        gone = e.status == 404
+    check(gone, "file deleted")
     print("%d passed, %d failed" % tuple(ok))
     return 1 if ok[1] else 0
 
