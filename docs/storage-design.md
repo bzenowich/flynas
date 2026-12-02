@@ -427,6 +427,61 @@ UI.
 - Rejected: AES-GCM preference (4.5× slower here), and RSA certificates
   (slow signing, larger handshakes).
 
+### 6.5 Spike results (Pi 4, 2026-12-02)
+
+Setup:
+- `ONLY=nginx-h3 bin/arm-flynas-runtime` builds the same OpenResty 1.25.3.1
+  plus `--with-http_v3_module` (OpenSSL 3.5.9 through the compat layer).
+- It ran as a separate one-worker nginx on port 8443, TCP and UDP, with
+  `quic_gso on` (a no-op on DragonFly, §6.2).
+- TLS 1.3 with FlyNAS's ChaCha20-first order. `$ssl_cipher` in the access
+  log confirmed `TLS_CHACHA20_POLY1305_SHA256` for both h2 and h3.
+- Downloads were a static 256 MB file (sendfile on, but TLS copies anyway).
+  Uploads went to a Lua location that reads the whole body into memory and
+  returns 204.
+- Clients ran on the LAN host: curl 8.5 `--http2` for h2, and
+  `tools/drive/h3bench.py` (aioquic 1.9.2) for h3, one connection per
+  client, requests one after another.
+- CPU is the nginx worker's TIME delta, run under the Pi lock.
+
+| Test | h2 MB/s | h2 ms/MB | h3 MB/s | h3 ms/MB | h3/h2 CPU |
+|---|---|---|---|---|---|
+| GET 1 × 256 MB | 77.3 | 8.1 | 36.8\* | 10.5 | 1.30 |
+| GET 4 clients × 256 MB | 69.2 | 8.0 | 56.2\* | 11.2 | 1.40 |
+| PUT 32 × 4 MB, 1 client | 49.3 | 15.4 | 14.1\* | 30.4 | 1.97 |
+| PUT 4 clients × 16 × 4 MB | 63.7 | 15.1 | 22.1\* | 32.1 | 2.13 |
+| PUT 1 × 64 MB | | | 9.6\* | 85 | |
+
+\* The h3 MB/s figures are bound by the Python client: aioquic used as
+much CPU as wall time. Read the **ms/MB** columns, which are server-side.
+
+The same mix measured system-wide with `kern.cp_time`, 128 MB of uploads:
+- h2: user 1.07 s, sys 1.54 s, intr 0.32 s.
+- h3: user 2.42 s, sys 2.51 s, intr 0.69 s.
+
+Both user (nginx's QUIC stack, per-packet crypto and ACKs) and kernel
+(one `recvmsg` per datagram) roughly double. For downloads, h3 adds
+about 15% in each.
+
+Findings:
+- **Downloads are within the 1.3× gate** (1.3-1.4×), even without UDP
+  GSO.
+- **Uploads cost about 2× h2 per MB**, and h3 MB/s was capped by the
+  Python client. This is the Pi's bottleneck direction, so HTTP/3 stays
+  off (§6.3 step 4). Phase 5's work is decided by uploads: receive-side
+  batching (UDP GRO plus an nginx patch, or `recvmmsg`) before GSO.
+- **nginx 1.25's QUIC body path is superlinear in body size** when the
+  whole body is buffered: 57 ms/MB at 16 MB, 99 at 64 MB, 300 at 256 MB.
+  Drive's requests are at most 8 MB (tus PATCH) or 4 MB (chunk PUT), so
+  the table uses 4 MB bodies. This is still a reason to move to a newer
+  nginx before turning h3 on.
+- With AES-256-GCM negotiated (the first run, before ChaCha20 order was
+  set), every row was 2-4× more expensive: h2 GET 31 ms/MB, h2 PUT
+  41 ms/MB. The ChaCha20-first order matters as much as the protocol.
+- `ngx.req.socket()` raises on h2 and h3 requests in this lua-nginx-module.
+  The streaming tus PATCH and chunk PUT readers would need
+  `ngx.req.read_body()` or a newer module to run over h3.
+
 ## 7. Web front-end (PC and mobile browsers)
 
 - **Technology:**
@@ -571,6 +626,20 @@ Each phase ends with tests on h2dev and on the Pi, and `bin/check` clean.
 | **6. Deletion protection** | retention policies, retain-until, governance and compliance modes, legal hold, ransomware restore flow (restore a folder to a point in time) | tests that no API (user, admin, S3 later) can remove a locked version; GC never collects a locked chunk; point-in-time folder restore |
 | **7. S3 gateway** | the §8.2 subset, access keys, aws-chunked + CRC trailers, Object Lock mapped onto §8.3 | restic, rclone and Kopia backup + restore + check runs; s3-tests subset for the implemented operations; Object Lock refuses deletes from rclone/aws-cli |
 | **8+.** | WebDAV; desktop sync client; content search over client-extracted text; WOPI office editing in an app VM; E2E folders; off-box replication | per feature |
+
+Phases 1-2 status (2026-12-02): done; details and numbers in
+`docs/drive.md` §8, contract in `docs/drive-api.md`.
+- Crash tests (worker kill, guest power cut during uploads and during
+  GC), the race test, dedup, tus 22/22, API 270/270, CLI 16/16 with a
+  0-byte 10k-file re-upload, and `bin/drive-fsck` all pass on h2dev. tus
+  and API also pass on the Pi.
+- Pi download: 98.8 MB/s. Pi tus upload: 43-52 MB/s, above §6.1's
+  31-37, but at 50-61 ms/MB of nginx CPU against §6.1's 45-47. That CPU
+  criterion is **not met** (FastCDC plus per-chunk files and rows), and
+  it is the open item.
+- The HTTP/3 numbers are in §6.5.
+- Not yet verified: a power cut with the drive root on HAMMER2 (h2dev's
+  is UFS, drive.md §8.1).
 
 Phase 3 status (2026-12-01): web UI, WASM worker and tests in
 `docs/drive-ui.md`; Puppeteer desktop + phone 26/26 and the 1 GiB
