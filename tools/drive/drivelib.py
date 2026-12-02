@@ -167,7 +167,7 @@ class Client:
         self.host, self.port = u.hostname, u.port or (80 if self.plain else 443)
         self.token, self.cookie, self.csrf, self.timeout = token, cookie, None, timeout
         self.conn = None
-        self.sent = 0           # request body bytes sent (upload accounting)
+        self.sent = 0           # chunk bytes sent by upload() (dedup accounting)
         if cookie and not token:
             self.csrf = self.get_json("/drive/v1/session").get("csrf")
 
@@ -206,8 +206,6 @@ class Client:
             try:
                 self.conn.request(method, path, body=body, headers=h)
                 r = self.conn.getresponse()
-                if body:
-                    self.sent += len(body)
                 if stream:
                     return r, None
                 return r, r.read()
@@ -318,6 +316,8 @@ class Client:
                 if r.status != 204:
                     with lock:
                         errs.append(ApiError(r.status, d))
+                else:
+                    c.sent += len(data)
             with lock:
                 self.sent += c.sent
 

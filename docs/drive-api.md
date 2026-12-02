@@ -12,6 +12,18 @@ Contents: 1 conventions, 2 auth, 3 entries, 4 metadata, 5 change feed,
 10 trash, versions, search, usage, 11 limits, 12 status codes and error
 tags, 13 differences from storage-design.md.
 
+Changes:
+
+- 2026-12-01 (implementation, pinned by `tools/drive/test_api.py`):
+  path syntax errors (relative, empty component, trailing or double
+  slash) are `400 bad_request`; bad name *contents* stay `invalid_name`
+  (§1). A malformed id (not `n:<digits>`) is `400 bad_request`; a
+  well-formed unknown one `404 not_found` (§1). `tokens/create` with
+  `expires` in the past → `400 bad_request` (§2.2). A chunk the caller
+  sent in a chunk PUT counts as held from then on, even if that upload
+  is cancelled (§6.1 `need`). URLs may be up to 32 KiB, enough for
+  `download_zip` with 1000 ids (§7.3).
+
 ## 1. Conventions
 
 - Base URL: `https://<nas>/drive/v1`. Same origin as the FlyNAS admin UI;
@@ -32,7 +44,8 @@ tags, 13 differences from storage-design.md.
     components. Matching is byte-exact and case-sensitive (clients should
     send NFC; the server stores names as given).
   - `id`: an opaque string (today `"n:<decimal>"`); stable across renames
-    and moves, never reused. The root's id is returned by `get_metadata
+    and moves, never reused. A malformed id → `400 bad_request`, an
+    unknown one → `404 not_found`. The root's id is returned by `get_metadata
     {"path": "/"}`.
 - **Names:** 1-255 bytes of valid UTF-8, no `/`, no NUL, no control
   characters (< 0x20, 0x7f), not `.` or `..`, no leading or trailing spaces.
@@ -270,7 +283,8 @@ Result:
 - `need`: the distinct chunk hashes the client must send, over all
   accepted files, in first-use order. A chunk is left out only if the
   caller already provably holds it (it is in a file they can read, or they
-  uploaded it before; storage-design.md §4.3). An empty `need` means
+  sent its bytes in an earlier chunk PUT, even one of a cancelled upload;
+  storage-design.md §4.3). An empty `need` means
   `finish` can be called at once (re-upload of known content costs no
   transfer).
 - The session pins its chunks until it finishes or expires. `expires` is

@@ -270,6 +270,7 @@ local function split_path(p)
     if p == "/" then return {} end
     local comps = {}
     for comp in (p:sub(2) .. "/"):gmatch("([^/]*)/") do
+        if comp == "" then throw(400, "bad_request", "empty path component (double or trailing slash)") end
         check_name(comp)
         comps[#comps + 1] = comp
     end
@@ -1116,7 +1117,7 @@ local function check_file(f, i)
             throw(400, "bad_manifest", "files[" .. i .. "].chunks[" .. (k - 1) .. "] must be [hash, length]")
         end
         if not ch[1]:match("^" .. ("[0-9a-f]"):rep(64) .. "$") then
-            throw(400, "bad_manifest", "chunk hashes are 64 lowercase hex digits")
+            throw(400, "bad_request", "chunk hashes are 64 lowercase hex digits")
         end
         local len = ch[2]
         if len < 1 or len > chunker.MAX or len ~= math.floor(len) then
@@ -1423,7 +1424,9 @@ _M.token_auth = wrap(function(c, hash)
     if not r.last_used or r.last_used < t - 60000 then
         Q(c, "UPDATE tokens SET last_used = ? WHERE id = ?", t, r.id)
     end
-    return token_out(r)
+    local out = token_out(r)
+    out.user_id = r.user_id
+    return out
 end)
 
 -- garbage collection ------------------------------------------------------------

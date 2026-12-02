@@ -23,7 +23,11 @@ cjson.decode_max_depth(64)
 -- invalid there) and replaced after encoding.
 local EMPTY = "\1[]\1"
 local EMPTY_JSON = '"\\u0001%[%]\\u0001"'   -- a gsub pattern
+-- Entries come from drive/store.lua (possibly a thread VM, where cjson.null
+-- cannot be made), so the root's parent_id arrives as nil; send null.
+local NODE_TAGS = { file = true, folder = true, deleted = true }
 local function mark_empty(t)
+    if NODE_TAGS[t.tag] and t.parent_id == nil and t.id then t.parent_id = cjson.null end
     for k, v in pairs(t) do
         if type(v) == "table" then
             if next(v) == nil then t[k] = EMPTY else mark_empty(v) end
@@ -228,12 +232,19 @@ local function token_create(user)
     local tok = "fdt_" .. ngx.encode_base64(raw):gsub("+", "-"):gsub("/", "_"):gsub("=", "")
     local r = run("token_create", user.id, a.name, scopes, a.expires, fsio.blake3_hex(tok))
     r.token = tok
+    if r.expires == nil then r.expires = cjson.null end
+    if r.last_used == nil then r.last_used = cjson.null end
     return json_out(r)
 end
 
 local function token_list(user)
     json_body()
-    return json_out({ tokens = run("token_list", user.id) })
+    local ts = run("token_list", user.id)
+    for _, t in ipairs(ts) do
+        if t.expires == nil then t.expires = cjson.null end
+        if t.last_used == nil then t.last_used = cjson.null end
+    end
+    return json_out({ tokens = ts })
 end
 
 local function token_revoke(user)
@@ -348,7 +359,7 @@ end
 local function space_usage(user)
     json_body()
     local u = run("usage", user.ns)
-    return json_out({ used = u.used, quota = u.quota, current = u.current, versions = u.versions,
+    return json_out({ used = u.used, quota = u.quota or cjson.null, current = u.current, versions = u.versions,
         trash = u.trash })
 end
 
