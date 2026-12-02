@@ -25,6 +25,8 @@
 -- state). See tus_begin() for crash repair.
 local ffi = require("ffi")
 local chunker = require("drive.chunker")   -- declares fastcdc_state
+-- fsync or not (config.lua `sync`; off on HAMMER2, whose fsync is not durable)
+local SYNC = require("drive.config").fsync
 
 ffi.cdef[[
 typedef struct { uint32_t cv[8]; uint64_t chunk_counter; uint8_t buf[64];
@@ -100,6 +102,7 @@ local function mkdir1(dir)
 end
 
 local function fsync_path(path)
+    if not SYNC then return true end
     local fd = C.open(path, O_RDONLY + O_CLOEXEC)
     if fd < 0 then return nil, errstr("open " .. path) end
     local rc = C.fsync(fd)
@@ -147,7 +150,7 @@ local function write_new(path, p, n, sync)
     local fd = C.open(path, O_WRONLY + O_CREAT + O_TRUNC + O_CLOEXEC, ffi.new("int", 416))
     if fd < 0 then return nil, errstr("create " .. path) end
     local ok, err = write_all(fd, p, n)
-    if ok and sync and C.fsync(fd) ~= 0 then ok, err = nil, errstr("fsync " .. path) end
+    if ok and sync and SYNC and C.fsync(fd) ~= 0 then ok, err = nil, errstr("fsync " .. path) end
     C.close(fd)
     if not ok then os.remove(path) end
     return ok, err
@@ -351,12 +354,17 @@ end
 ---bytes (extra bytes were never hashed and are cut off). Anything else
 ---restarts the upload at the end of the last listed chunk (each listed
 ---chunk is durable: its line is written after the chunk is stored); the
----client resends from that offset, which tus allows.
+---client resends from that offset, which tus allows. A missing or torn
+---state file (a power cut after its unsynced rename can leave it empty)
+---is one more such case.
 function _M.tus_begin(tmpdir, id)
     local part, stp, lst = tus_paths(tmpdir, id)
-    local state, offset, cstart = load_state(stp)
-    if not state then return nil, offset end
     local _, total = read_lst(lst)
+    local state, offset, cstart = load_state(stp)
+    if not state then
+        -- forces the restart below: offset - cstart > any part file size
+        state, offset, cstart = "", math.huge, total
+    end
     local fd = C.open(part, O_WRONLY + O_CREAT + O_CLOEXEC, ffi.new("int", 416))
     if fd < 0 then return nil, errstr("open " .. part) end
     local size = tonumber(C.lseek(fd, 0, SEEK_END))
@@ -383,7 +391,7 @@ end
 ---tus_write(fd, state, data, from) -> state, consumed, hex, len | nil, err
 ---Writes data from byte `from` (0-based) up to the next chunk cut or the
 ---end. At a cut the part file is fsynced and hex, len are the chunk's
----BLAKE3 and length; the caller pins it and calls tus_store().
+---BLAKE3 and length; the caller calls tus_store().
 function _M.tus_write(fd, state, data, from)
     ffi.copy(TS, state, TSZ)
     local p = ffi.cast("const uint8_t *", data) + from
@@ -396,7 +404,7 @@ function _M.tus_write(fd, state, data, from)
     TS.offset = TS.offset + m
     local hex, clen
     if cut then
-        if C.fsync(fd) ~= 0 then return nil, errstr("fsync") end
+        if SYNC and C.fsync(fd) ~= 0 then return nil, errstr("fsync") end
         hex = hexdigest(TS.h)
         clen = tonumber(TS.offset - TS.chunk_start)
         b3.blake3_hasher_init(TS.h)
@@ -405,34 +413,77 @@ function _M.tus_write(fd, state, data, from)
     return ffi.string(TS, TSZ), m, hex, clen
 end
 
+---tus_piece(fd, state, data, ctx) -> fd, state, nchunks | nil, err, fd?
+---One received piece in one call (one thread-pool hop, one copy of the
+---piece): write it, and for every chunk that ends inside it store the
+---part file, record and pin the chunk (store.chunk_stored, in this same
+---thread) and list it, then go on in a fresh part file. ctx: {tmpdir, id,
+---root, db, ns_id, ttl}. On an error the part file is closed (fd nil);
+---tus_begin() repairs from the chunk list on the next PATCH.
+---@param fd integer
+---@param state string
+---@param data string
+---@param ctx {tmpdir: string, id: string, root: string, db: string, ns_id: integer, ttl: integer}
+function _M.tus_piece(fd, state, data, ctx)
+    local store = require("drive.store")   -- lazily: store requires fsio
+    local from, n, nchunks = 0, #data, 0
+    while from < n do
+        local ns, m, hex, clen = _M.tus_write(fd, state, data, from)
+        if not ns then C.close(fd); return nil, m end
+        state, from = ns, from + m
+        if hex then
+            local nfd, err = _M.tus_store(fd, ctx.tmpdir, ctx.id, ctx.root, hex, true)
+            if not nfd then return nil, err end
+            local ok
+            ok, err = store.chunk_stored(ctx.db, ctx.ns_id, ctx.id, hex, clen, ctx.ttl, ctx.root)
+            if ok then ok, err = _M.tus_append(ctx.tmpdir, ctx.id, hex, clen) end
+            if not ok then
+                C.close(nfd --[[@as integer]])
+                return nil, type(err) == "table" and (err.message or err.tag) or err
+            end
+            fd = nfd --[[@as integer]]
+            nchunks = nchunks + 1
+        end
+    end
+    return fd, state, nchunks
+end
+
 ---tus_final(fd, state) -> hex, len | false: the last, partial chunk at the
 ---end of the upload (fsynced), or false when the upload ended on a cut.
 function _M.tus_final(fd, state)
     ffi.copy(TS, state, TSZ)
     local len = tonumber(TS.offset - TS.chunk_start)
     if len == 0 then return false end
-    if C.fsync(fd) ~= 0 then return nil, errstr("fsync") end
+    if SYNC and C.fsync(fd) ~= 0 then return nil, errstr("fsync") end
     return hexdigest(TS.h), len
 end
 
----tus_store(fd, tmpdir, id, root, hex, len, reopen) -> new fd | true | nil, err
+---tus_store(fd, tmpdir, id, root, hex, reopen) -> new fd | true | nil, err
 ---The part file holds the finished chunk `hex` (already fsynced): move it
----into the store, list it, and (reopen) start an empty part file.
-function _M.tus_store(fd, tmpdir, id, root, hex, len, reopen)
+---into the store and (reopen) start an empty part file. The caller records
+---it (store.chunk_stored) and then lists it (tus_append).
+function _M.tus_store(fd, tmpdir, id, root, hex, reopen)
     C.close(fd)
-    local part, _, lst = tus_paths(tmpdir, id)
+    local part = tus_paths(tmpdir, id)
     local ok, err = store_file(part, root, hex)
-    if not ok then return nil, err end
-    local line = hex .. " " .. len .. "\n"
-    local lfd = C.open(lst, O_WRONLY + O_CREAT + O_APPEND + O_CLOEXEC, ffi.new("int", 416))
-    if lfd < 0 then return nil, errstr("open " .. lst) end
-    ok, err = write_all(lfd, ffi.cast("const uint8_t *", line), #line)
-    C.close(lfd)
     if not ok then return nil, err end
     if not reopen then return true end
     local nfd = C.open(part, O_WRONLY + O_CREAT + O_TRUNC + O_CLOEXEC, ffi.new("int", 416))
     if nfd < 0 then return nil, errstr("create " .. part) end
     return nfd
+end
+
+---tus_append(tmpdir, id, hex, len): append a stored, recorded chunk to the
+---upload's chunk list (what tus_begin() trusts after a crash).
+function _M.tus_append(tmpdir, id, hex, len)
+    local _, _, lst = tus_paths(tmpdir, id)
+    local line = hex .. " " .. len .. "\n"
+    local lfd = C.open(lst, O_WRONLY + O_CREAT + O_APPEND + O_CLOEXEC, ffi.new("int", 416))
+    if lfd < 0 then return nil, errstr("open " .. lst) end
+    local ok, err = write_all(lfd, ffi.cast("const uint8_t *", line), #line)
+    C.close(lfd)
+    if not ok then return nil, err end
+    return true
 end
 
 ---tus_save(fd, tmpdir, id, state): end of a PATCH; record the state.

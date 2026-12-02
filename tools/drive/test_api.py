@@ -19,7 +19,9 @@ PASS = FAIL = 0
 FAILED = []
 A = B = None          # clients for users A and B
 REMOTE = None
-DDB = "/var/db/flynas-drive/drive.db"
+# the target's drive.db: root from conf/drive.conf (drive/config.lua), as sh
+DDB = ('$(R=$(sed -n "s/^ *root *= *//p" /usr/local/flynas/conf/drive.conf 2>/dev/null); '
+       'echo "${R:-/var/db/flynas-drive}")/drive.db')
 
 
 def check(cond, msg):
@@ -550,6 +552,17 @@ def t_changes():
     check(len(r["entries"]) == len(by), "at most one entry per node")
     r2 = A.post("files/list/continue", {"cursor": r["cursor"]})
     check(r2["entries"] == [], "caught up -> []")
+    o = up_entry(A, "/C/in/moved.txt", b"changed", mode="overwrite")
+    r2 = A.post("files/list/continue", {"cursor": r2["cursor"]})
+    check([(x["id"], x.get("rev")) for x in r2["entries"]] == [(o["id"], o["rev"])], "overwrite -> entry with the new rev")
+    rr = A.post("files/restore_revision", {"id": o["id"], "rev": out["rev"]})
+    r2 = A.post("files/list/continue", {"cursor": r2["cursor"]})
+    check([x.get("rev") for x in r2["entries"]] == [rr["rev"]], "restore_revision -> entry with the new rev")
+    r, d = A.raw("PUT", "/drive/v1/files/thumbnail?id=%s&rev=%s&size=256" % (o["id"], rr["rev"]), WEBP,
+                 {"Content-Type": "image/webp"})
+    r2 = A.post("files/list/continue", {"cursor": r2["cursor"]})
+    check([x.get("thumbnails") for x in r2["entries"]] == [[256]], "new thumbnail -> entry with thumbnails")
+    r = r2
     r = A.post("files/list/continue", {"cursor": flat})
     ids = {x["id"] for x in r["entries"]}
     check(b["id"] in ids and out["id"] not in ids, "non-recursive cursor sees only direct children")

@@ -1,0 +1,39 @@
+#!/bin/sh
+# drive-fsck [--fix [--garbage-only]] [--verify] [--grace SECONDS] — check the Drive store
+# (drive.db + chunk files) for consistency; lua/drive/fsck.lua explains the
+# checks. Runs as www (re-executes itself through su when started as root).
+# Safe while FlyNAS runs. Exit: 0 clean, 1 problems found and all repaired,
+# 2 problems left (errors, or garbage without --fix).
+if [ "$(id -u)" = 0 ]; then
+    q=""; for a in "$@"; do q="$q '$a'"; done
+    exec su -m www -c "sh $0$q"
+fi
+exec /usr/local/bin/luajit - "$@" <<'LUA'
+package.path = "/usr/local/flynas/lua/?.lua;" .. package.path
+local fix, verify, grace, gonly = false, false, nil, false
+local i = 1
+while arg[i] do
+    if arg[i] == "--fix" then fix = true
+    elseif arg[i] == "--verify" then verify = true
+    elseif arg[i] == "--garbage-only" then gonly = true
+    elseif arg[i] == "--grace" then i = i + 1; grace = tonumber(arg[i])
+    else io.stderr:write("usage: drive-fsck [--fix [--garbage-only]] [--verify] [--grace SECONDS]\n"); os.exit(64) end
+    i = i + 1
+end
+local fsck = require("drive.fsck")
+local ok, rep = pcall(fsck.run, { fix = fix, garbage_only = gonly, verify = verify, grace_s = grace })
+if not ok then io.stderr:write("drive-fsck: ", tostring(rep), "\n"); os.exit(3) end
+local s = rep.stats
+print(("drive-fsck: %d nodes, %d manifests, %d chunk rows, %d chunk files (%.1f MiB)%s"):format(
+    s.nodes or 0, s.manifests or 0, s.chunk_rows or 0, s.files or 0, (s.bytes or 0) / 1048576,
+    s.recent_orphans and (", %d recent unregistered files skipped"):format(s.recent_orphans) or ""))
+print(("drive-fsck: %d errors, %d garbage, %d fixed%s"):format(rep.errors, rep.garbage, rep.fixed,
+    (rep.errors == 0) and " — clean" or ""))
+if rep.errors == 0 and rep.garbage == 0 then os.exit(0) end
+if fix then
+    -- recheck: anything left?
+    local rep2 = fsck.run({ grace_s = grace, log = function() end })
+    if rep2.errors == 0 and rep2.garbage == 0 then os.exit(1) end
+end
+os.exit(2)
+LUA

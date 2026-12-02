@@ -23,6 +23,8 @@ Changes:
   sent in a chunk PUT counts as held from then on, even if that upload
   is cancelled (§6.1 `need`). URLs may be up to 32 KiB, enough for
   `download_zip` with 1000 ids (§7.3).
+- 2026-12-02: `503 unavailable` also when the store stays write-locked
+  past its 5 s busy timeout (§12); clients already retry 503.
 
 ## 1. Conventions
 
@@ -632,7 +634,7 @@ protocol extension (appending chunk lists), not planned for v1.
 | 422 | `hash_mismatch`, `length_mismatch` |
 | 429 | `rate_limited` (with `Retry-After`) |
 | 500 | `internal` |
-| 503 | `unavailable` (drive store not mounted / maintenance; with `Retry-After`) |
+| 503 | `unavailable` (drive store not mounted / maintenance / busy; with `Retry-After`) |
 | 507 | `quota_exceeded` (user quota or disk full) |
 
 Retry rules for clients: retry `429`, `503` (after `Retry-After`), other

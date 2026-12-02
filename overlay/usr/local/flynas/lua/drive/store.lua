@@ -122,6 +122,10 @@ local function conn(path)
     if old then
         c:exec("DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS uploads;")
     end
+    -- Commits are acknowledged to clients as durable (upload finish, moves):
+    -- FULL syncs the WAL at every commit. Where fsync buys nothing (config
+    -- `sync`, HAMMER2) NORMAL: WAL order is kept, checkpoints still sync.
+    c:exec(cfg.fsync and "PRAGMA synchronous = FULL" or "PRAGMA synchronous = NORMAL")
     local ok, serr = c:exec(SCHEMA)
     if not ok then c:close(); return nil, serr end
     c:exec("PRAGMA user_version = " .. SCHEMA_VERSION)
@@ -487,6 +491,7 @@ local function add_version(c, ns, node, man, author, mtime, t)
         "VALUES (?, ?, ?, ?, ?, ?) RETURNING id", node, man.hash, man.size, mtime, t, author)
     Q(c, "UPDATE nodes SET cur_version = ?, mtime = ?, server_modified = ? WHERE id = ?",
         v.id, mtime, t, node)
+    journal(c, ns, node, nil, t)        -- content changed: the change feed reports the node
     return v.id
 end
 
@@ -1080,8 +1085,16 @@ end
 
 _M.thumb_put = wrap(function(c, ns, args, ctype, bytes)
     local h = thumb_target(c, ns, args)
+    local t = now()
+    local new = not Q1(c, "SELECT 1 AS x FROM thumbs WHERE ns_id = ? AND content_hash = ? AND size = ?",
+        ns.id, h, args.size)
     Q(c, "INSERT OR REPLACE INTO thumbs (ns_id, content_hash, size, mime, bytes, created) " ..
-        "VALUES (?, ?, ?, ?, ?, ?)", ns.id, h, args.size, ctype, db.blob(bytes), now())
+        "VALUES (?, ?, ?, ?, ?, ?)", ns.id, h, args.size, ctype, db.blob(bytes), t)
+    if new then   -- entries' `thumbnails` changed: report the live files with this content
+        Q(c, "INSERT INTO journal (ns_id, node_id, old_parent, at) SELECT ?, n.id, NULL, ? " ..
+            "FROM nodes n JOIN versions v ON v.id = n.cur_version " ..
+            "WHERE n.ns_id = ? AND v.manifest = ? AND n.deleted_at IS NULL", ns.id, t, ns.id, h)
+    end
     return true
 end, true)
 
@@ -1225,13 +1238,21 @@ _M.chunk_check = wrap(function(c, ns, id, hash)
     return { len = r.len, have = r.have == 1 }
 end)
 
----chunk_stored(path, ns_id, upload_id, hash, len, ttl): the chunk file is in
----place; record it.
-_M.chunk_stored = wrap(function(c, ns_id, id, hash, len, ttl)
+---chunk_stored(path, ns_id, upload_id, hash, len, ttl, root?): the chunk
+---file is in place; record (and pin) it. A negotiated upload pinned the
+---chunk at upload/start. A tus upload pins it here, after storing; with
+---`root` the file must still be there inside this transaction: the
+---sweeper unlinks under the write lock, so once pinned here it stays (a
+---file found already stored may have been swept in between).
+_M.chunk_stored = wrap(function(c, ns_id, id, hash, len, ttl, root)
     local t = now()
     Q(c, "INSERT INTO chunks (hash, size, refs, created, last_unref) VALUES (?, ?, 0, ?, ?) " ..
         "ON CONFLICT(hash) DO NOTHING", hash, len, t, t)
+    Q(c, "INSERT OR IGNORE INTO upload_chunks (upload_id, hash, len, have) VALUES (?, ?, ?, 1)", id, hash, len)
     Q(c, "UPDATE upload_chunks SET have = 1 WHERE upload_id = ? AND hash = ?", id, hash)
+    if root and not fsio.chunk_exists(root, hash) then
+        throw(409, "chunk_gone", "chunk " .. hash .. " was swept while being stored; resend")
+    end
     Q(c, "INSERT OR IGNORE INTO held (ns_id, chunk) VALUES (?, ?)", ns_id, hash)
     Q(c, "UPDATE uploads SET expires = ? WHERE id = ?", t + ttl, id)
     return true
@@ -1347,14 +1368,6 @@ _M.tus_get = wrap(function(c, id)
     return u or false
 end)
 
----tus_pin(path, id, hash, len, ttl): pin a chunk before it is stored.
-_M.tus_pin = wrap(function(c, id, hash, len, ttl)
-    local t = now()
-    Q(c, "INSERT OR IGNORE INTO upload_chunks (upload_id, hash, len, have) VALUES (?, ?, ?, 0)", id, hash, len)
-    Q(c, "UPDATE uploads SET expires = ? WHERE id = ?", t + ttl, id)
-    return true
-end, true)
-
 ---tus_commit(path, ns, id, list) -> entry: the upload is complete; list is
 ---{{hex, len}, ...} (every chunk stored and recorded).
 _M.tus_commit = wrap(function(c, ns, id, list)
@@ -1362,8 +1375,8 @@ _M.tus_commit = wrap(function(c, ns, id, list)
     if not u then throw(404, "upload_not_found", "no such upload") end
     local t = now()
     local hash, blob = manifest_of(list)
-    -- Every listed chunk was pinned and stored before it was listed; after
-    -- a crash its chunk_stored() may be missing.
+    -- Every listed chunk was stored and recorded before it was listed (a
+    -- crash may still have lost the row where the commit was not synced).
     for _, ch in ipairs(distinct(list)) do
         Q(c, "INSERT INTO chunks (hash, size, refs, created, last_unref) VALUES (?, ?, 0, ?, ?) " ..
             "ON CONFLICT(hash) DO NOTHING", ch[1], ch[2], t, t)
@@ -1432,12 +1445,12 @@ end)
 -- garbage collection ------------------------------------------------------------
 
 local function sweep_uploads(c, t)
-    local tus = {}
-    for _, u in ipairs(Q(c, "SELECT id, kind FROM uploads WHERE expires < ? LIMIT 1000", t)) do
+    local tus, rows = {}, Q(c, "SELECT id, kind FROM uploads WHERE expires < ? LIMIT 1000", t)
+    for _, u in ipairs(rows) do
         end_upload(c, u.id)
         if u.kind == "tus" then tus[#tus + 1] = u.id end
     end
-    return tus
+    return { n = #rows, tus = tus }
 end
 
 local function sweep_trash(c, t, days)
@@ -1509,9 +1522,9 @@ function _M.sweep(path, opts)
     local ok, res = pcall(function()
         local t = opts.now or now()
         local st = {}
-        local tus = step(c, sweep_uploads, t)
-        for _, id in ipairs(tus) do fsio.tus_abort(cfg.tmp, id) end
-        st.uploads = #tus
+        local up = step(c, sweep_uploads, t)
+        for _, id in ipairs(up.tus) do fsio.tus_abort(cfg.tmp, id) end
+        st.uploads = up.n
         st.trash = step(c, sweep_trash, t, opts.trash_days)
         st.versions = step(c, sweep_versions, t, opts.version_days, opts.max_versions)
         step(c, sweep_journal, t)

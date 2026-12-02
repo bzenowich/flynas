@@ -588,3 +588,100 @@ for the Pi produce `/usr/local/lib/lib*.so`, which the Lua side loads with
   `assert(io.open(...))` for `/dev/urandom` and jwt's temp files (an open
   failure now raises instead of indexing nil), and `---@cast` after checks
   LuaLS can't follow (`json.response()` / `ngx.exit()` ending the request).
+
+## 8. Chunk store and `/drive/v1` (storage-design.md §10 phases 1-2, 2026-12-02)
+
+The prototype's whole-file blobs are replaced by the content-defined
+chunk store of storage-design.md §4. The contract is `docs/drive-api.md`.
+Code: `lua/drive/{v1,api,store,fsio,chunker,gc,fsck,config,io}.lua`,
+FastCDC in `src/fastcdc/` (built into `libfastcdc.so` like BLAKE3).
+Tools: `tools/drive/` (`flydrive.py` CLI, `drivelib.py`, the tests below,
+`v1bench.py`, `h3bench.py`), `bin/drive-fsck`.
+
+### 8.1 Durability and `sync` (drive.conf)
+
+`sync = auto | on | off` (default `auto`) controls fsync of chunk files,
+tus part/state files and the SQLite `synchronous` level.
+
+- `on`: chunk files are fsynced before their row commits, and the tus
+  chunk list is fsynced. SQLite runs `synchronous = FULL`.
+- `off`: no fsync, and SQLite runs `synchronous = NORMAL` (WAL). After a
+  crash the database is consistent, but the last transactions may be lost.
+- `auto`: `off` when the drive root is on HAMMER2, `on` elsewhere.
+  `config.lua` finds the filesystem from `mount -p`, by longest prefix,
+  following null mounts.
+
+**Why `off` is right on HAMMER2.** HAMMER2's fsync writes the file's
+blocks but does not flush the volume header. Its own DESIGN notes say a
+fast fsync is still to be implemented. After a power cut, the mount
+recovers the last *filesystem* sync point, which is coherent and keeps
+write order. So an fsync buys no durability there and costs throughput:
+Pi tus uploads went from 24.7 MB/s with fsync to 44-53 MB/s without.
+What keeps the store safe is ordering: a chunk file exists before its row
+commits, and the sweeper unlinks before its commit. A recovered snapshot
+can therefore hold a file without a row, which fsck reports as garbage,
+but never a row without a file. **Unverified:** the HAMMER2 no-fsync path
+has not been power-cut tested, because h2dev's drive root is UFS (`sync`
+resolves to `on` there). A power-cut run on a HAMMER2 drive root is still
+open.
+
+### 8.2 Crash model
+
+- **Negotiated upload** (`upload/start` → chunk PUTs → `finish`). Each
+  chunk PUT stores the file, then records and pins the chunk
+  (`upload_chunks.have = 1`). `finish` commits the version and all
+  refcounts in one transaction. A crash anywhere leaves either the old
+  state or the new one, plus a session that `upload/start` can resume.
+- **tus** is chunked server-side. The `.lst` chunk list is trusted; the
+  `.st` state file is not. `tus_begin` repairs a mismatch, or a missing or
+  torn `.st` (seen after a real power cut), by restarting at the list's
+  total. Each stored chunk is pinned in the same thread call that writes
+  it (`fsio.tus_piece`: one thread-pool hop per received 1 MB piece).
+- **GC.** A chunk is swept when `refs = 0`, `last_unref` is older than the
+  grace period, and no `upload_chunks` row pins it. A chunk the user sent
+  stays offered as present (`held`) until it is swept. The race tests
+  check that a sweep never removes a chunk an open session listed as
+  present.
+- **Busy store.** When SQLite stays write-locked past its 5 s busy
+  timeout, the request returns `503 unavailable` with `Retry-After`,
+  which clients retry (drive-api.md §12). It used to return 500.
+- **fsck.** `bin/drive-fsck [--fix] [--grace S] [--verify]` checks:
+  refcounts against versions and manifests, chunk rows against files,
+  manifests, the search index and session leftovers. It also runs
+  garbage-only daily from the GC timer (`fsck_every`).
+
+### 8.3 Tests (h2dev, 2026-12-02)
+
+| Suite | Result |
+|---|---|
+| `tools/drive/test-drive.sh` (tus) | 22/22 (h2dev and Pi) |
+| `tools/drive/test-api.sh` (every endpoint and error, drive-api.md) | 270/270 (h2dev and Pi) |
+| `tools/drive/test-cli.sh` (`flydrive.py`; 10k-file tree re-upload sends 0 bytes) | 16/16 |
+| `test_crash.py --only kill` (SIGKILL every worker 3× during uploads) | 6/6, 481 acknowledged files intact |
+| `test_crash.py --only power` (QMP `system_reset` during uploads) | 8/8: fsck clean, 163 acknowledged files intact, negotiated and tus uploads resume |
+| `test_crash.py --only gc` (power cut mid-sweep, 7114 garbage chunks) | 9/9: cut with 5614 left, fsck 0 errors, live files intact, `--fix` → clean |
+| `test_crash.py --only race` (pin/held orderings + 35 s of writers against a back-to-back zero-grace sweeper) | 10/10 |
+
+Each power cut on h2dev needs a manual `fsck -y /` of the guest's UFS
+root (soft updates inconsistency). `test_crash.py` does that over the
+serial console.
+
+### 8.4 Pi measurements (kernel #26, AOR libc, drive root on HAMMER2 RAID6)
+
+| Run | MB/s | nginx ms/MB |
+|---|---|---|
+| tus upload, 8 clients, 64 MB files, 8 MB PATCHes (`bench.sh`), 4 runs | 43.2-51.6 | 50-61 |
+| negotiated upload, 8 clients, 64 MB files (`v1bench.py up`) | 26.7 (Python client bound) | 47 |
+| download, 4 parallel GETs of a 64 MB file, 40 s (`v1bench.py down`) | 98.8 | 20 |
+
+Against §6.1 (31-37 MB/s, 45-47 ms/MB), tus upload throughput is higher.
+CPU per MB is 10-30% worse. Against §6.3's 35-38 ms/MB on the same
+kernel it is about 1.5× worse. The Pi is CPU-saturated during these runs
+(busy 365-375% of 400). The cost the chunked path adds, measured with a
+LuaJIT microbenchmark: FastCDC 4.3 ms/MB and the copy of each 1 MB piece
+into the thread-pool VM 2.2 ms/MB (BLAKE3 3.5 ms/MB, the prototype paid
+that too). On top of that come one file create plus rename and one
+SQLite transaction per ~1 MB chunk. Download meets the ≥ 90 MB/s exit
+criterion. `v1bench.py` reads nginx CPU over the whole run, start-up
+included, while `bench.sh` reads only its middle, so 20 ms/MB on download
+is an upper bound.

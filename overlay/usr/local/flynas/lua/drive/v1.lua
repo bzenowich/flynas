@@ -42,7 +42,10 @@ end
 ffi.cdef[[
 unsigned long crc32(unsigned long crc, const unsigned char *buf, unsigned int len);
 ]]
-local zlib = ffi.load("z")
+-- libz.so.3 is base; the unversioned dev link can be missing (the Pi
+-- image's /usr/lib/libz.so points at a build-host path).
+local zok, zlib = pcall(ffi.load, "z")
+if not zok then zlib = ffi.load("libz.so.3") end
 
 local fs, st = dio.fs, dio.st
 local locks = ngx.shared.drive_locks
@@ -97,7 +100,11 @@ local function fail_err(err, what)
         return fail(err.status or STATUS[err.tag] or 400, err.tag, err.message, extra)
     end
     ngx.log(ngx.ERR, "drive ", what or "", ": ", tostring(err))
-    if tostring(err):find("No space left", 1, true) then
+    local es = tostring(err)
+    if es:find("database is locked", 1, true) or es:find("database is busy", 1, true) then
+        return fail(503, "unavailable", "the drive is busy; retry")
+    end
+    if es:find("No space left", 1, true) then
         return fail(507, "quota_exceeded", "the disk is full")
     end
     return fail(500, "internal", "internal error")

@@ -209,15 +209,14 @@ local function tus_head(id, user)
     return ngx.exit(200)
 end
 
--- A chunk ended in the part file: pin it, store it, record it. Returns the
--- new part file's fd (reopen) or true.
+-- A chunk ended in the part file: store it, record (and pin) it, list it.
+-- Returns the new part file's fd (reopen) or true.
 local function store_chunk(fd, ns, id, hex, clen, reopen)
-    local ok, err = st("tus_pin", id, hex, clen, TTL)
-    if not ok then fs("tus_close", fd); return nil, errmsg(err) end
-    local nfd
-    nfd, err = fs("tus_store", fd, cfg.tmp, id, cfg.chunks, hex, clen, reopen)
+    local nfd, err = fs("tus_store", fd, cfg.tmp, id, cfg.chunks, hex, reopen)
     if not nfd then return nil, err end
-    ok, err = st("chunk_stored", ns.id, id, hex, clen, TTL)
+    local ok
+    ok, err = st("chunk_stored", ns.id, id, hex, clen, TTL, cfg.chunks)
+    if ok then ok, err = fs("tus_append", cfg.tmp, id, hex, clen) end
     if not ok then
         if reopen then fs("tus_close", nfd) end
         return nil, errmsg(err)
@@ -265,24 +264,23 @@ local function tus_patch(id, user, ns)
     -- Stream: receive a piece, then chunk + hash + write it (in the thread
     -- pool or inline). A broken connection keeps what arrived, as tus asks.
     local left, piece, ioerr, broken = clen, cfg.piece, nil, false
+    local ctx = { tmpdir = cfg.tmp, id = id, root = cfg.chunks, db = cfg.db, ns_id = ns.id, ttl = TTL }
     while left > 0 and not ioerr do
         local data, rerr, partial = sock:receive(left < piece and left or piece)
         if not data then
             data, broken = partial, true
             ngx.log(ngx.INFO, "drive patch ", id, ": body read ended at ", off, ": ", rerr)
         end
-        local from, n = 0, data and #data or 0
-        while from < n do
-            local ns2, m, hex, chl = fs("tus_write", fd, state, data, from)
-            if not ns2 then ioerr = m; fd = nil; break end
-            state, from, off = ns2, from + m, off + m
-            if hex then
-                local nfd, err = store_chunk(fd, ns, id, hex, chl, true)
-                if not nfd then ioerr = err; fd = nil; break end
-                fd = nfd
+        local n = data and #data or 0
+        if n > 0 then
+            local nfd, ns2 = fs("tus_piece", fd, state, data, ctx)
+            if not nfd then
+                ioerr, fd = ns2, nil
+            else
+                fd, state, off = nfd, ns2, off + n
             end
         end
-        left = left - from
+        left = left - n
         if broken then break end
     end
 

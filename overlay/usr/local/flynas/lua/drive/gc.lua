@@ -29,12 +29,40 @@ local function tick(premature)
     end
 end
 
+-- Once a day: scripts/drive-fsck --fix --garbage-only, as a child process
+-- (ngx.pipe; the worker does not block). It removes what crashes leave and
+-- the sweeper cannot see: chunk files whose row never committed, file-less
+-- rows, stale tmp files. It never changes refcounts.
+local FSCK = "/usr/local/flynas/scripts/drive-fsck"
+
+local function fsck_tick(premature)
+    if premature then return end
+    local f = io.open(cfg.root .. "/drive.db", "r")
+    if not f then return end
+    f:close()
+    local okp, pipe = pcall(require, "ngx.pipe")
+    if not okp then return end
+    local proc, err = pipe.spawn({ "/bin/sh", FSCK, "--fix", "--garbage-only" })
+    if not proc then ngx.log(ngx.ERR, "drive fsck spawn: ", err); return end
+    proc:set_timeouts(nil, 3600000, nil, 3600000)
+    local out = proc:stdout_read_all() or ""
+    local ok, reason, status = proc:wait()
+    local level = (status == 0 or status == 1) and ngx.NOTICE or ngx.ERR
+    ngx.log(level, "drive fsck (garbage): exit ", tostring(status or reason), "; ",
+        (out:gsub("\n", "; "):sub(1, 1500)))
+end
+
 ---Start the sweeper timer (call from init_worker in one worker).
 function _M.start()
     local every = tonumber(cfg.gc_every) or 60
     if every <= 0 then return end
     local ok, err = ngx.timer.every(every, tick)
     if not ok then ngx.log(ngx.ERR, "drive gc timer: ", err) end
+    local fevery = tonumber(cfg.fsck_every) or 86400
+    if fevery > 0 then
+        ngx.timer.at(600, fsck_tick)                -- first run 10 min after start
+        ngx.timer.every(fevery, fsck_tick)
+    end
 end
 
 return _M

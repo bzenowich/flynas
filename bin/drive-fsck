@@ -1,0 +1,8 @@
+#!/bin/sh
+# bin/drive-fsck [h2dev|pi] [--fix] [--verify] [--grace S] — run the Drive
+# store check (/usr/local/flynas/scripts/drive-fsck, lua/drive/fsck.lua) on
+# the target and pass its exit status back (0 clean, 1 repaired, 2 left).
+cd "$(dirname "$0")/.."
+T=h2dev
+case $1 in h2dev|pi) T=$1; shift ;; esac
+echo "sh /usr/local/flynas/scripts/drive-fsck $*" | sh tools/drive/remote.sh "$T"
