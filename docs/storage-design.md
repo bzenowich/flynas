@@ -346,11 +346,19 @@ UI.
 
 ### 6.2 What it costs on the Pi
 
-- **One system call per ~1.2-1.4 KB packet.** nginx's QUIC sends a
-  datagram with `sendmsg` unless the kernel offers UDP GSO
-  (`UDP_SEGMENT`), and receives one per `recvmsg`. DragonFly has neither
-  `sendmmsg`/`recvmmsg` nor UDP GSO/GRO, and GENET has no segmentation
-  offload. That is ~750 receive calls per MB of upload, plus ACKs sent,
+- **One system call and one trip through the stack per ~1.2-1.4 KB
+  packet.** Checked in nginx 1.25.3's source (`src/event/quic/`):
+  - **Send:** nginx uses UDP GSO (`UDP_SEGMENT`, one `sendmsg` carrying up
+    to 64 KB that the kernel splits into datagrams) when its configure
+    test finds it. Otherwise it makes one `sendmsg` per datagram. The
+    test is only in `auto/os/linux`, so a DragonFly build never looks.
+  - **Receive:** nginx makes one `recvmsg` per datagram on every OS,
+    Linux included. It does not use `recvmmsg` or `UDP_GRO`.
+  - **What DragonFly has:** no `sendmmsg`/`recvmmsg` (in neither the
+    kernel nor libc), no UDP socket options at all, no software GRO
+    layer, and GENET has no segmentation offload.
+
+  That is ~750 receive calls per MB of upload, plus the ACKs sent,
   against a handful of large `read`s over TCP. The Pi's uploads are
   already CPU-bound at ~45 ms/MB, mostly in the kernel.
 - QUIC encrypts per packet: the same ChaCha20-Poly1305, plus a ChaCha20
@@ -377,12 +385,16 @@ UI.
    argues for moving to a newer OpenResty). Measure on the Pi: upload and
    download MB/s and ms CPU per MB, h3 against h2, with `tools/drive/bench.sh`
    extended for h3 (curl with HTTP/3, or `aioquic`).
-3. **Kernel work if the cost is the syscalls,** in our DragonFly fork:
-   - `sendmmsg`/`recvmmsg`: small, and they fit the "maximize every
-     peripheral" goal;
-   - then software UDP GSO (`UDP_SEGMENT`: one `sendmsg` carries many
-     datagrams, segmented in the kernel, checksums left to GENET's TX
-     offload), and GRO on receive if receive dominates.
+3. **Kernel work if the cost is per packet,** in our DragonFly fork,
+   in this order:
+   - **UDP GSO (`UDP_SEGMENT`)** for sends (downloads). nginx already
+     uses it; its configure test only needs to run on DragonFly too.
+     Checksums are left to GENET's TX offload.
+   - **UDP GRO (`UDP_GRO`)** for receives (uploads, the Pi's bottleneck).
+     It needs software GRO in the receive path, and an nginx patch,
+     because nginx never asks for it.
+   - **`recvmmsg`/`sendmmsg`** last: cheap to add and useful to other
+     software, but nginx doesn't call them.
 4. **Enable `Alt-Svc: h3`** only when h3 uploads cost no more than ~1.3×
    h2 per MB on the Pi, or for remote clients only. Until then HTTP/3 is
    off by default and can be turned on in `drive.conf`.
