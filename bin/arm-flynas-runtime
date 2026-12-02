@@ -27,7 +27,8 @@
 # rebuilds just dnsmasq into an existing WORK/rt and repacks the tarball
 # (ONLY=helper does the same for flynas-helper + flcrypt, ONLY=blake3 / ONLY=fastcdc for
 # Drive's libblake3.so / libfastcdc.so, ONLY=nginx for OpenSSL + nginx against the
-# existing WORK/stage).
+# existing WORK/stage; ONLY=nginx-h3 builds WORK/nginx-h3, the same nginx
+# with --with-http_v3_module (OpenSSL compat QUIC layer), for measurements).
 #
 # Patches (all small, all applied here):
 #  - LuaJIT Makefile: DragonFly as a cross target (LUAJIT_OS_BSD).
@@ -154,7 +155,9 @@ build_dnsmasq() {
 
 # nginx (OpenResty bundle in $OR) against $ST's LuaJIT and the TLS library.
 build_nginx() {
-[ $SSL_LIB = openssl ] && build_openssl
+if [ $SSL_LIB = openssl ] && ! { [ -n "${NGX_H3:-}" ] && [ -f "$ST/ossl/usr/local/lib/libssl.a" ]; }; then
+    build_openssl
+fi
 step nginx
 python3 - "$OR/ngx_lua-0.10.26/src/ngx_http_lua_ssl_client_helloby.c" <<'EOF'
 import sys
@@ -229,9 +232,15 @@ LUAJIT_INC=$ST/usr/local/include/luajit-2.1 LUAJIT_LIB=$ST/usr/local/lib \
     --without-http_memcached_module --without-mail_pop3_module \
     --without-mail_imap_module --without-mail_smtp_module \
     --add-module=../ngx_devel_kit-0.3.3 --add-module=../ngx_lua-0.10.26 \
-    > ../../../nginx.log 2>&1
+    ${NGX_H3:+--with-http_v3_module} > ../../../nginx.log 2>&1
 make $J >> ../../../nginx.log 2>&1
-make install DESTDIR="$ST" >> ../../../nginx.log 2>&1
+if [ -n "${NGX_H3:-}" ]; then	# the HTTP/3 variant goes beside, not into, the runtime
+    cp objs/nginx "$WORK/nginx-h3"
+    llvm-strip-18 --strip-unneeded "$WORK/nginx-h3"
+    ls -l "$WORK/nginx-h3"
+else
+    make install DESTDIR="$ST" >> ../../../nginx.log 2>&1
+fi
 }
 
 install_nginx() {	# nginx (+ openssl3) from $ST into the runtime tree
@@ -288,7 +297,14 @@ if [ -n "${ONLY:-}" ]; then	# ONLY="dnsmasq helper": refresh those in WORK/rt
             OR=$B/openresty-1.25.3.1/bundle
             build_nginx
             install_nginx ;;
-        *) echo "ONLY: unknown step $o (dnsmasq, helper, blake3, fastcdc, nginx)" >&2; exit 1 ;;
+        nginx-h3)	# WORK/nginx-h3 only (no repack): the storage-design §6 HTTP/3 spike
+            [ -f "$ST/usr/local/lib/libluajit-5.1.a" ] || { echo "no $ST" >&2; exit 1; }
+            rm -rf "$B/openresty-1.25.3.1"
+            tar -xzf "$SRC/openresty-1.25.3.1.tar.gz" -C "$B"
+            OR=$B/openresty-1.25.3.1/bundle NGX_H3=1
+            build_nginx
+            exit 0 ;;
+        *) echo "ONLY: unknown step $o (dnsmasq, helper, blake3, fastcdc, nginx, nginx-h3)" >&2; exit 1 ;;
         esac
     done
     pack
