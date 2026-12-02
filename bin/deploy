@@ -76,6 +76,11 @@ if [ ! -f /usr/local/lib/libblake3.so ] || \
    [ -n "$(find /usr/local/flynas/src/blake3 -newer /usr/local/lib/libblake3.so -name "*.[ch]")" ]; then
     sh /usr/local/flynas/src/blake3/build.sh /usr/local/lib/libblake3.so || echo "WARNING: libblake3 build failed"
 fi
+# libfastcdc.so, the Drive chunker (ffi.load("fastcdc")), same rule
+if [ ! -f /usr/local/lib/libfastcdc.so ] || \
+   [ -n "$(find /usr/local/flynas/src/fastcdc -newer /usr/local/lib/libfastcdc.so -name "*.[ch]")" ]; then
+    sh /usr/local/flynas/src/fastcdc/build.sh /usr/local/lib/libfastcdc.so || echo "WARNING: libfastcdc build failed"
+fi
 # thread_pool / TLS 1.3 includes that depend on the nginx build, default
 # drive.conf, Drive scratch root /var/db/flynas-drive
 sh /usr/local/flynas/scripts/nginx-features.sh || echo "WARNING: nginx-features.sh failed"

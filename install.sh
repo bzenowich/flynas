@@ -165,6 +165,9 @@ else
     step "Building libblake3"
     sh "${FLYNAS_DIR}/src/blake3/build.sh" /usr/local/lib/libblake3.so \
         || warn "libblake3 build failed; Drive uploads will not work"
+    step "Building libfastcdc"
+    sh "${FLYNAS_DIR}/src/fastcdc/build.sh" /usr/local/lib/libfastcdc.so \
+        || warn "libfastcdc build failed; Drive uploads will not work"
 fi
 chown root:"$FLYNAS_GROUP" "${FLYNAS_DIR}/bin/flynas-helper"
 chmod 4750 "${FLYNAS_DIR}/bin/flynas-helper"

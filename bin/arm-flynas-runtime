@@ -25,8 +25,8 @@
 # dnsmasq 2.91 (h2dev's package version; DHCP for the app-VM bridge) is
 # built too, into /usr/local/sbin/dnsmasq. `ONLY=dnsmasq bin/arm-flynas-runtime`
 # rebuilds just dnsmasq into an existing WORK/rt and repacks the tarball
-# (ONLY=helper does the same for flynas-helper + flcrypt, ONLY=blake3 for
-# Drive's libblake3.so, ONLY=nginx for OpenSSL + nginx against the
+# (ONLY=helper does the same for flynas-helper + flcrypt, ONLY=blake3 / ONLY=fastcdc for
+# Drive's libblake3.so / libfastcdc.so, ONLY=nginx for OpenSSL + nginx against the
 # existing WORK/stage).
 #
 # Patches (all small, all applied here):
@@ -260,6 +260,13 @@ build_blake3() {	# libblake3.so (NEON) for Drive uploads: ffi.load("blake3")
         "$RT/usr/local/lib/libblake3.so"
 }
 
+build_fastcdc() {	# libfastcdc.so, the Drive chunker: ffi.load("fastcdc")
+    step fastcdc
+    mkdir -p "$RT/usr/local/lib"
+    CC=$CC sh "$REPO/overlay/usr/local/flynas/src/fastcdc/build.sh" \
+        "$RT/usr/local/lib/libfastcdc.so"
+}
+
 pack() {
     OUT=$WORK/flynas-runtime-aarch64.tgz
     tar -czf "$OUT" --owner=0 --group=0 --mode=go-w -C "$RT" usr
@@ -273,6 +280,7 @@ if [ -n "${ONLY:-}" ]; then	# ONLY="dnsmasq helper": refresh those in WORK/rt
         dnsmasq) build_dnsmasq ;;
         helper) build_helper ;;
         blake3) build_blake3 ;;
+        fastcdc) build_fastcdc ;;
         nginx)	# fresh OpenResty tree, LuaJIT + lualib from the last full build
             [ -f "$ST/usr/local/lib/libluajit-5.1.a" ] || { echo "no $ST" >&2; exit 1; }
             rm -rf "$B/openresty-1.25.3.1"
@@ -280,7 +288,7 @@ if [ -n "${ONLY:-}" ]; then	# ONLY="dnsmasq helper": refresh those in WORK/rt
             OR=$B/openresty-1.25.3.1/bundle
             build_nginx
             install_nginx ;;
-        *) echo "ONLY: unknown step $o (dnsmasq, helper, blake3, nginx)" >&2; exit 1 ;;
+        *) echo "ONLY: unknown step $o (dnsmasq, helper, blake3, fastcdc, nginx)" >&2; exit 1 ;;
         esac
     done
     pack
@@ -382,6 +390,7 @@ cp -R "$ST"/usr/local/share/luajit-2.1* "$RT/usr/local/share/"
 echo /usr/local/lib > "$RT/usr/local/libdata/ldconfig/flynas"
 build_dnsmasq
 build_blake3
+build_fastcdc
 find "$RT" -type f \( -perm -u+x -o -name '*.so*' \) \
     -exec llvm-strip-18 --strip-unneeded {} \; 2>/dev/null || true
 

@@ -263,4 +263,14 @@ function _M.empty_state()
     return fresh_state()
 end
 
+---BLAKE3-256 of n bytes at p (a string or a pointer), as lowercase hex.
+---@param p string|ffi.cdata*
+---@param n? integer default #p
+---@return string
+function _M.blake3_hex(p, n)
+    b3.blake3_hasher_init(H)
+    b3.blake3_hasher_update(H, p, n or #(p --[[@as string]]))
+    return hexdigest(H)
+end
+
 return _M

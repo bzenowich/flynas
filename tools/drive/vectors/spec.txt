@@ -1,0 +1,69 @@
+# Drive chunking test vector inputs (docs/drive-api.md §9.4).
+# vectors.txt = `vectors gen spec.txt` adds the expected values.
+#
+# A vector's input is the concatenation of its segments:
+#   prng SEED SKIP LEN   bytes [SKIP, SKIP+LEN) of the xorshift32 stream
+#                        from SEED (nonzero): x ^= x<<13; x ^= x>>17;
+#                        x ^= x<<5 (uint32), each new x emitted as 4 bytes,
+#                        little-endian; the first word is xs32(SEED).
+#   fill BYTE LEN        LEN copies of BYTE
+# Expected values (vectors.txt only):
+#   size N               input length
+#   chunk OFF LEN HEX    each chunk: offset, length, BLAKE3-256 (lowercase hex)
+#   manifest HEX         manifest hash (drive-api.md §9.3)
+#   file HEX             BLAKE3-256 of the whole input
+#   end
+
+vector empty
+end
+
+vector one-byte
+fill 97 1
+end
+
+vector small-100k
+prng 1 0 102400
+end
+
+vector min-exact
+prng 2 0 262144
+end
+
+vector min-plus-1
+prng 2 0 262145
+end
+
+vector avg-exact
+prng 3 0 1048576
+end
+
+vector max-exact
+prng 4 0 4194304
+end
+
+vector odd-5m
+prng 7 0 5000001
+end
+
+vector zeros-9m
+fill 0 9437184
+end
+
+vector random-20m
+prng 5 0 20971520
+end
+
+# random-20m with 1000 bytes inserted at 10 MiB: shares all chunks but
+# the one or two around the insert with random-20m
+vector insert-20m
+prng 5 0 10485760
+prng 99 0 1000
+prng 5 10485760 10485760
+end
+
+vector mixed
+fill 255 300000
+prng 11 3 700001
+fill 0 5000000
+prng 12 0 123457
+end

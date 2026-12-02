@@ -17,6 +17,11 @@
 ---@field offset ffi.cdata*|integer int64_t; read back with tonumber()
 ---@field h blake3_hasher
 
+-- Owner: lua/drive/chunker.lua (src/fastcdc/fastcdc.h).
+---@class fastcdc_state: ffi.cdata*
+---@field fp ffi.cdata* uint64_t gear hash
+---@field pos ffi.cdata* uint64_t bytes of the current chunk so far
+
 -- Owner: lua/util/db.lua (sqlite3.h). Opaque handles.
 ---@class sqlite3: ffi.cdata*
 ---@class sqlite3_stmt: ffi.cdata*
