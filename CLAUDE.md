@@ -104,5 +104,7 @@ re-seeds the DB and app catalog only at master start.
 
 `docs/` — `FlyNAS-plan.md` (plan + progress log), `challenges.md`,
 `plan_july.md` (next steps), `develop_july.md` (dev-scaffolding eval),
-`dfly-arm.md` (plan for porting DragonFly to arm64 / Raspberry Pi 4).
+`dfly-arm.md` (plan for porting DragonFly to arm64 / Raspberry Pi 4),
+`storage-design.md` (Drive features, chunk store, API, HTTP/3, S3 and the
+development plan), `drive.md` (the Drive data path as built).
 Retired legacy launch/mount scripts live in `attic/`.
