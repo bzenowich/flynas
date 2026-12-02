@@ -572,6 +572,11 @@ Each phase ends with tests on h2dev and on the Pi, and `bin/check` clean.
 | **7. S3 gateway** | the §8.2 subset, access keys, aws-chunked + CRC trailers, Object Lock mapped onto §8.3 | restic, rclone and Kopia backup + restore + check runs; s3-tests subset for the implemented operations; Object Lock refuses deletes from rclone/aws-cli |
 | **8+.** | WebDAV; desktop sync client; content search over client-extracted text; WOPI office editing in an app VM; E2E folders; off-box replication | per feature |
 
+Phase 3 status (2026-12-01): web UI, WASM worker and tests in
+`docs/drive-ui.md`; Puppeteer desktop + phone 26/26 and the 1 GiB
+reload/resume upload pass on h2dev; the manual phone checklist and a 1 GiB
+run on the Pi LAN are still open.
+
 Order rationale: the storage model (phase 1) decides everything after it,
 and its crash safety is hardest to retrofit. The API comes before the UI
 because the UI is its first client, and the CLI is the test harness. The

@@ -374,6 +374,17 @@ try {
     const bad = errors.filter(e => !/favicon|ERR_ABORTED|net::ERR_|Failed to load resource/.test(e));
     assert(bad.length === 0, `page errors: ${bad.join(' | ')}`);
     ok('no page errors');
+
+    // the admin UI (same session cookie) links to the Drive app
+    if (!MOCK) {
+        await page.setViewport({ width: 1280, height: 800 });
+        await page.goto(BASE + '/', { waitUntil: 'networkidle0' });
+        const link = await page.waitForSelector('a[href="/drive/"]', { timeout: 15000 });
+        await link.click();
+        await page.waitForSelector('#app:not([hidden])', { timeout: 15000 });
+        assert(new URL(page.url()).pathname === '/drive/', 'admin link opens /drive/');
+        ok('admin UI sidebar "Drive" link opens the Drive app');
+    }
 } catch (e) {
     failed = true;
     console.log(e.stack || e.message);

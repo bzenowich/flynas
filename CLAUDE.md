@@ -106,5 +106,6 @@ re-seeds the DB and app catalog only at master start.
 `plan_july.md` (next steps), `develop_july.md` (dev-scaffolding eval),
 `dfly-arm.md` (plan for porting DragonFly to arm64 / Raspberry Pi 4),
 `storage-design.md` (Drive features, chunk store, API, HTTP/3, S3 and the
-development plan), `drive.md` (the Drive data path as built).
+development plan), `drive.md` (the Drive data path as built), `drive-ui.md` (the Drive web
+client, its tests and the manual phone checklist).
 Retired legacy launch/mount scripts live in `attic/`.

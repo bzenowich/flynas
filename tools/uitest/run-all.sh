@@ -114,6 +114,11 @@ run network    test-network.mjs
 run monitoring test-monitoring.mjs
 run vms        test-vms.mjs
 run apps       test-apps.mjs
+# Drive web UI (needs /drive/v1): WASM vectors in Chrome, then the UI test
+# on desktop + phone viewports (its own uitest-drive-* folder, purged after).
+# The 1 GiB reload/resume run is test-drive-1g.mjs, by hand (slow).
+run drive-wasm test-drive-wasm-chrome.mjs
+run drive-ui   test-drive-ui.mjs
 
 # OIDC tests (shared seed; torn down at exit).
 oidc_seed
