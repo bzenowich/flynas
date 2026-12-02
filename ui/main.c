@@ -1214,6 +1214,20 @@ void Sidebar(void) {
         for (int i = 0; i < (int)NAV_COUNT; i++) {
             NavItem(i);
         }
+        // the Drive web client is its own app (static/drive/), a plain link
+        CLAY(CLAY_ID("NavDrive"), {
+            .layout = {
+                .sizing = { .width = CLAY_SIZING_GROW(0) },
+                .padding = { 24, 24, 10, 10 },
+            },
+            .backgroundColor = Clay_Hovered() ? COLOR_NAV_HOVER : COLOR_SIDEBAR,
+            .userData = FrameAllocateCustomData((CustomHTMLData) { .link = CLAY_STRING("/drive/"), .cursorPointer = true }),
+        }) {
+            CLAY_TEXT(CLAY_STRING("Drive"), CLAY_TEXT_CONFIG({
+                .fontId = FONT_ID_BODY, .fontSize = 18, .textColor = COLOR_TEXT,
+                .userData = FrameAllocateCustomData((CustomHTMLData) { .disablePointerEvents = true }),
+            }));
+        }
     }
 }
 
