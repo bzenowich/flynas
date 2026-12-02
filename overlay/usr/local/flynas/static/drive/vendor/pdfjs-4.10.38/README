@@ -1,0 +1,3 @@
+pdf.js 4.10.38 (pdfjs-dist npm, legacy/build), Apache-2.0 (LICENSE).
+Tarball sha256 1011b38553532d7078c59f26b15a471f8dae00f101b60e2add9b8511737a1ce0
+Unmodified, renamed .mjs -> .js (nginx mime.types may lack mjs; module scripts need a JS type). Loaded on demand by js/preview.js.

@@ -1,0 +1,28 @@
+{
+  "name": "FlyNAS Drive",
+  "short_name": "Drive",
+  "id": "/drive/",
+  "start_url": "/drive/",
+  "scope": "/drive/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1a73e8",
+  "description": "Files on your FlyNAS",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" },
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "share_target": {
+    "action": "/drive/share-target",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url",
+      "files": [{ "name": "files", "accept": ["*/*", "image/*", "video/*", "audio/*", "application/pdf", "text/*"] }]
+    }
+  }
+}

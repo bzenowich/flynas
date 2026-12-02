@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1a73e8">
+<meta name="color-scheme" content="light dark">
+<title>FlyNAS Drive</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Drive">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="js/app.js"></script>
+</head>
+<body>
+<div id="boot" class="boot">Loading…</div>
+
+<div id="login" class="login" hidden>
+  <form id="loginForm" class="login-card">
+    <h1><img src="icon.svg" alt="" width="36" height="36"> FlyNAS Drive</h1>
+    <label class="field"><span>Username</span><input id="loginUser" autocomplete="username" autocapitalize="off" required></label>
+    <label class="field" hidden><span id="loginHint">Code</span><input id="loginCode" inputmode="numeric" autocomplete="one-time-code" maxlength="8"></label>
+    <div id="loginErr" class="err" role="alert"></div>
+    <button class="btn primary" type="submit">Continue</button>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <header class="topbar">
+    <button id="menuBtn" class="icon only-phone" aria-label="Menu"><svg class="ic" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+    <a class="brand" href="#/"><img src="icon.svg" alt="" width="28" height="28"><span>Drive</span></a>
+    <form id="searchForm" class="search" role="search">
+      <svg class="ic" viewBox="0 0 24 24"><path d="M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14zm9 16l-4.5-4.5"/></svg>
+      <input id="search" type="search" placeholder="Search in Drive" aria-label="Search" enterkeyhint="search">
+    </form>
+    <button id="layoutBtn" class="icon" aria-label="Toggle grid"></button>
+    <button id="userBtn" class="avatar" aria-label="Account"></button>
+  </header>
+
+  <nav class="sidebar" id="sidebar">
+    <button id="newBtn" class="btn primary new-btn"><svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New</button>
+    <a class="nav-item" data-view="files" href="#/"><svg class="ic" viewBox="0 0 24 24"><path d="M3 15l4-10h10l4 10v4H3zm0 0h18"/></svg>My Drive</a>
+    <a class="nav-item" data-view="trash" href="#trash"><svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-8 0l1 13h8l1-13"/></svg>Trash</a>
+    <div id="quota" class="quota" hidden>
+      <div class="bar"><span></span></div>
+      <div class="quota-text"></div>
+      <div class="quota-detail"></div>
+    </div>
+  </nav>
+  <div id="scrim" class="scrim"></div>
+
+  <main id="main">
+    <div class="toolbar">
+      <div id="crumbs" class="crumbs"></div>
+      <div class="sel-actions">
+        <span id="selCount" class="sel-count"></span>
+        <button class="btn ghost" data-action="download" title="Download"><svg class="ic" viewBox="0 0 24 24"><path d="M12 4v12m0 0l-5-5m5 5l5-5M4 20h16"/></svg><span>Download</span></button>
+        <button class="btn ghost" data-action="rename" title="Rename (F2)"><svg class="ic" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"/></svg><span>Rename</span></button>
+        <button class="btn ghost" data-action="move" title="Move"><svg class="ic" viewBox="0 0 24 24"><path d="M5 12h14m0 0l-5-5m5 5l-5 5"/></svg><span>Move</span></button>
+        <button class="btn ghost" data-action="copy" title="Copy"><svg class="ic" viewBox="0 0 24 24"><path d="M8 8h11v11H8zM5 16V5h11"/></svg><span>Copy</span></button>
+        <button class="btn ghost" data-action="versions" title="Versions"><svg class="ic" viewBox="0 0 24 24"><path d="M12 7v5l3 2M4 12a8 8 0 1 0 2.3-5.6M4 4v4h4"/></svg><span>Versions</span></button>
+        <button class="btn ghost" data-action="delete" title="Move to trash (Del)"><svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-8 0l1 13h8l1-13"/></svg><span>Trash</span></button>
+        <button class="btn ghost" data-action="restore" title="Restore"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 3-6.3M4 4v5h5"/></svg><span>Restore</span></button>
+        <button class="btn ghost" data-action="purge" title="Delete forever"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg><span>Delete forever</span></button>
+        <button id="emptyTrashBtn" class="btn ghost" hidden>Empty trash</button>
+      </div>
+    </div>
+    <div id="list" class="list" role="grid" aria-label="Files"></div>
+    <div id="empty" class="empty" hidden></div>
+    <div class="drop-hint">Drop files or folders to upload</div>
+  </main>
+
+  <aside id="details" class="details" aria-label="Details"></aside>
+
+  <nav id="bottombar" class="bottombar only-phone">
+    <button class="bb" data-action="upload"><svg class="ic" viewBox="0 0 24 24"><path d="M12 16V4m0 0l-5 5m5-5l5 5M4 20h16"/></svg><span>Upload</span></button>
+    <button class="bb" data-action="newfolder"><svg class="ic" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10v6m-3-3h6"/></svg><span>Folder</span></button>
+    <button class="bb" id="phoneSelect"><svg class="ic" viewBox="0 0 24 24"><path d="M5 12l5 5l9-10"/></svg><span>Select</span></button>
+    <button class="bb" data-action="download"><svg class="ic" viewBox="0 0 24 24"><path d="M12 4v12m0 0l-5-5m5 5l5-5M4 20h16"/></svg><span>Download</span></button>
+    <button class="bb" data-action="move"><svg class="ic" viewBox="0 0 24 24"><path d="M5 12h14m0 0l-5-5m5 5l-5 5"/></svg><span>Move</span></button>
+    <button class="bb" data-action="rename"><svg class="ic" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"/></svg><span>Rename</span></button>
+    <button class="bb" data-action="delete"><svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-8 0l1 13h8l1-13"/></svg><span>Trash</span></button>
+    <button class="bb" data-action="restore"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 3-6.3M4 4v5h5"/></svg><span>Restore</span></button>
+    <button class="bb" data-action="purge"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg><span>Delete</span></button>
+  </nav>
+
+  <section id="uploads" class="uploads" hidden aria-label="Uploads">
+    <div class="up-head">
+      <button id="upToggle" class="up-title-btn"><span id="upTitle"></span></button>
+      <button id="upPauseAll" class="icon small" aria-label="Pause all"></button>
+      <button id="upClear" class="icon small" title="Clear finished" aria-label="Clear finished"><svg class="ic" viewBox="0 0 24 24"><path d="M5 12l5 5l9-10"/></svg></button>
+    </div>
+    <div class="up-total"><span id="upBar"></span></div>
+    <div id="upList" class="up-list"></div>
+  </section>
+
+  <div id="viewer" class="viewer" hidden role="dialog" aria-label="Preview">
+    <div class="v-top">
+      <button id="vClose" class="icon" aria-label="Close"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      <div class="v-title"><div id="vName"></div><div id="vMeta"></div></div>
+      <a id="vDownload" class="icon" aria-label="Download"><svg class="ic" viewBox="0 0 24 24"><path d="M12 4v12m0 0l-5-5m5 5l5-5M4 20h16"/></svg></a>
+    </div>
+    <button id="vPrev" class="v-nav prev" aria-label="Previous"><svg class="ic" viewBox="0 0 24 24"><path d="M15 5l-7 7l7 7"/></svg></button>
+    <div id="vBody" class="v-body"></div>
+    <button id="vNext" class="v-nav next" aria-label="Next"><svg class="ic" viewBox="0 0 24 24"><path d="M9 5l7 7l-7 7"/></svg></button>
+    <div id="vVersions" class="v-versions versions" hidden></div>
+  </div>
+
+  <dialog id="dlg"></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <input type="file" id="filePick" multiple hidden>
+  <input type="file" id="dirPick" webkitdirectory multiple hidden>
+</div>
+</body>
+</html>

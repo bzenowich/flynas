@@ -14,11 +14,9 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/../overlay/usr/local/flynas/src"
 OUT="$ROOT/../overlay/usr/local/flynas/static/drive/chunker.wasm"
 
+# Prefer system wasm-ld, fall back to the locally extracted lld (as ui/build.sh)
 if ! command -v wasm-ld >/dev/null 2>&1; then
-    # tools/lld ships wasm-ld-18 only; clang looks for plain wasm-ld
-    mkdir -p "$ROOT/../tools/lld/bin"
-    ln -sf ../usr/bin/wasm-ld-18 "$ROOT/../tools/lld/bin/wasm-ld"
-    export PATH="$ROOT/../tools/lld/bin:$ROOT/../tools/lld/usr/bin:$PATH"
+    export PATH="$ROOT/../tools/lld/usr/bin:$ROOT/../tools/lld/usr/lib/llvm-18/bin:$PATH"
 fi
 
 mkdir -p "$(dirname "$OUT")"

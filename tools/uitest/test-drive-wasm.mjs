@@ -1,7 +1,7 @@
 // Drive WASM chunker vs the shared test vectors (docs/drive-api.md §9.4),
 // under node: every vector fed whole, in odd split sizes and (for the
 // small ones) byte by byte. The headless-Chrome run of the same check
-// plus the throughput figure is in test-drive-ui.mjs (WASM section).
+// plus the throughput figure is test-drive-wasm-chrome.mjs.
 //   node tools/uitest/test-drive-wasm.mjs
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
