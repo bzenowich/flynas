@@ -1,0 +1,464 @@
+hash	date	verdict	severity	dragonfly_location	summary
+afbad317ed	2008-09-10	NOTFIX		pf.c:6789,7193	Re-enables state key/pcb linking; DragonFly keeps it #if 0 (feature not present).
+8a5c19762b	2008-10-02	AFFECTED	medium	pf.c:3640-3648 pf_set_rt_ifp	pf_set_rt_ifp passes &s->nat_src_node to pf_map_addr; with rdr sticky-address plus route-to/reply-to the sticky rdr node's raddr is overwritten (pf_map_addr ~2885) and new connections go to the wrong host.
+4b39772489	2008-11-24	FIXED		pf_table.c	splassert/pool flag propagation; DragonFly pf_table uses kmalloc M_NOWAIT where needed.
+6a95758ecf	2009-01-06	FIXED		pf_ruleset.c	rs_malloc return checks; DragonFly rs_malloc is kmalloc M_WAITOK
+6dcfee2baa	2009-01-16	AFFECTED	medium	pf.c:4073-4087 pf_test_rule; pf_get_translation 3157-3330	When no state is created (e.g. ICMP error type matching a nat rule, state_icmp) sk/nk from pf_get_translation are never freed; also pf_get_translation returns NULL after pf_state_key_setup on pf_get_sport/binat/rdr failure, leaving keys leaked. Kernel memory leak driven by traffic.
+3f6ba40989	2009-01-30	NOTFIX			splassert additions only.
+2864ff0bb2	2009-01-30	FIXED		pf.c:6164 pf_route	DragonFly pf_route sets ip->ip_sum = 0 unconditionally before optional sw checksum.
+13acc3b05c	2009-02-12	NA		-	Revert of pf_lb.c change 940eedf2f0, never in DragonFly.
+f4a037f0eb	2009-02-15	NOTFIX			Compile fix for kernels without pfsync.
+4e13ccdb9d	2009-02-17	NA		if_pfsync.c	pfsync v5 code; DragonFly has 4.4 pfsync.
+47da5481ca	2009-02-17	NA		if_pfsync.c	pfsync v5 tdb tailq; not in DragonFly.
+827aa0d272	2009-02-17	NOTFIX			Copyright only.
+7ecdb3dad1	2009-02-18	AFFECTED	medium	pf.c:3157-3330 pf_get_translation	No NAT NOP check: when the translation equals the original (e.g. static-port nat on an already-NAT address, binat to self) sk and nk are identical, second pf_state_key_attach collides with itself, state insert fails and packets are dropped.
+869678e2e7	2009-02-27	AFFECTED	medium	pf.c:880-905 pf_state_key_attach	No reuse of keys whose TCP states are >= FIN_WAIT_2; quick port reuse (common behind NAT/busy servers) fails state insertion and drops the new connection until the old state expires.
+e05d2179bb	2009-03-01	NA		if_pfsync.c	pfsync v5 IFF_RUNNING check.
+70bf7555ef	2009-03-05	NOTFIX		pf.c pf_test_state_icmp	Stricter ICMP state keying via pf_icmp_mapping (hardening redesign); DragonFly keeps 4.4 loose ICMP id keying.
+016929412c	2009-03-07	NA		-	Fix to pf_icmp_mapping code (70bf7555ef), not in DragonFly.
+312f620330	2009-03-15	NOTFIX			splsoftassert introduction.
+548ee26454	2009-04-07	NOTFIX			Copyright only.
+551ab43b6e	2009-04-11	AFFECTED	critical	pf.c pf_test ~6650 default case; pf_test_rule NAT rewrite switch ~3836-3870	(2009 errata, but NOT present in DragonFly) IPv4 packet with proto 58 (and IPv6 with proto 1) reaches pf_test_rule with pd.hdr NULL; nat/binat rule matching it dereferences pd->hdr.icmp6/icmp -> remote NULL-deref panic.
+b692f79c85	2009-04-14	NA		-	Match-rule era state NULL handling in pf_test; DragonFly code differs.
+a40c0c25cb	2009-04-15	NA		-	Post-4.4 regression fix (scrub inheritance after match rules).
+23370e62eb	2009-04-16	NA		-	set reassemble default (feature).
+af0dfc046d	2009-04-17	NA		-	lastr handling for match rules (post-4.4).
+4938e2fd28	2009-04-23	NA		-	Debug print in pf_icmp_mapping, not in DragonFly.
+17af9bfeae	2009-05-18	NA		-	rtableid type; DragonFly does not use rtableid outside pf.
+612f7ec93a	2009-05-31	NA		-	Transactional set options (feature).
+22760f565a	2009-06-05	NA		-	Routing domains, not in DragonFly.
+701867fb06	2009-06-08	FIXED		pfvar.h:285	PF_AEQ/ANEQ/AZERO fixed by DragonFly 29bc5c0c6f.
+99d0babf01	2009-06-08	FIXED		pfvar.h:285	Same macro fix series; DragonFly 29bc5c0c6f.
+3ad52e89bb	2009-06-08	FIXED		pf.c	PF_ANEQ with af=0; fixed by DragonFly 4a513d79a1.
+3476eba6ac	2009-06-08	FIXED		pfvar.h:285	Same macro fix series; DragonFly 29bc5c0c6f.
+94f5e683c2	2009-06-08	AFFECTED	low	pf.c:1735 pf_print_state_parts	Uses skw->proto when skw may be NULL (debug misc print after stack-key attach failure) -> NULL deref only with pf debug enabled.
+2556288006	2009-06-10	NA		if_pfsync.c	pfsync v5 bulk update.
+f994b649a0	2009-06-14	NA		if_pfsync.c	pfsync deferral (feature).
+e64ab58c21	2009-06-22	NA		-	scrub max-mss in match rules (post-4.4).
+c8b05fab2d	2009-06-22	AFFECTED	critical	pf.c pf_test_rule ~3836-3870, pf_test/pf_test6	(Errata follow-up, NOT present) no af check before ICMP/ICMPv6 NAT rewrite; same cross-family NULL deref as 551ab43b6e.
+4857391cb2	2009-06-25	NA		-	scrub_flags in match rules (post-4.4).
+c2a635014a	2009-06-26	NA		-	pf_icmp_mapping direction, not in DragonFly.
+8ceb30c714	2009-07-28	NA		-	pool_get check for match rule items (post-4.4).
+aa32edff6b	2009-07-28	NA		-	pf_rule_item leak (match rules, post-4.4).
+5fd13239c8	2009-08-25	AFFECTED	medium	pf_if.c:647	memcpy arguments reversed when growing pfi_buffer: with >64 interface addresses the dynaddr table is filled from uninitialized heap; wrong filtering and heap contents visible to root through the table.
+b7b6c0c1ca	2009-09-07	NA		-	static-port in post-4.7 NAT code.
+cf7c0bf78a	2009-09-16	FIXED		pf.c	PF_ANEQ copy/paste; fixed by DragonFly 4a513d79a1.
+9657ea0fee	2009-09-16	NOTFIX			Style.
+a3cf6b8e67	2009-10-29	NA		-	Post-4.7 route-to split.
+7d3e2ec58b	2009-11-03	NA		-	rdomains.
+5e04876a43	2009-11-11	NA		-	Pool-limit leaks in DIOCXCOMMIT code not in DragonFly.
+9f66a89a86	2009-11-22	NOTFIX			Cleanup after NAT rewrite.
+e727da6434	2009-11-23	NOTFIX			Removes nat_rule pointer (post-4.7 cleanup).
+c9a1e0e0f9	2009-11-23	NA		-	PF_LOG_FORCE log-flag scheme, post-4.4.
+49c2c3cc3a	2009-11-26	NA		pf.c pf_create_state	DragonFly initializes skw/sks to NULL already.
+c3a39c045e	2009-12-03	NA		if_pfsync.c	pfsync v5 interface setup.
+f5b489e17d	2009-12-08	NOTFIX			Debug level change.
+c3e2fff9d0	2009-12-14	NA		-	sticky-address reimplementation in post-4.7 NAT code.
+4efe3db76e	2010-01-10	NA		if_pfsync.c	pfsync v5 subheader.
+9feff036dd	2010-01-11	NA		if_pfsync.c	pfsync v5 debug code.
+83813cf59e	2010-01-11	AFFECTED	low	pf.c:4220-4240 pf_create_state	normalize_tcp_init / normalize_tcp_stateful failure paths return PF_DROP without freeing sk/nk from translation (OOM-mostly leak).
+38614c9687	2010-01-11	FIXED		pf.c:1011 pf_state_key_setup	DragonFly leaves *skp set so callers' cleanup/csfailed free the key.
+a24c6af165	2010-01-12	NA		if_pfsync.c	pfsync v5 input check.
+6d841e4a1d	2010-01-12	NA		if_pfsync.c	pfsync v5 refactor.
+79ead4cad4	2010-01-13	NOTFIX		pf.c:957	Defensive NULL check; DragonFly pf_detach_state already checks.
+9123a8646a	2010-01-14	NA		pf.c:1060	Over-eager free after 83813cf59e; DragonFly insert-failure path doesn't free attached keys.
+90cdfedd12	2010-01-14	NOTFIX			Comment.
+c06d1661a6	2010-01-14	NOTFIX			Debug output.
+9cfaa11c28	2010-01-14	NOTFIX			Pointless NULL test removal.
+a2fdc13d74	2010-01-18	NOTFIX			Logging conversion.
+0c449d8997	2010-02-04	AFFECTED	medium	pf.c:2898 pf_get_sport, 3157 pf_get_translation	Key orientation part is already right in DragonFly, but on port allocation failure pf_get_translation returns NULL and the packet passes untranslated (internal address leaks out), with leftover sk/nk reused in pf_create_state.
+bb0ef34296	2010-03-01	NOTFIX			splassert.
+5a056a9fd0	2010-03-23	NA		if_pfsync.c	pfsync v5 IPsec.
+5bcaec1df0	2010-05-12	NA		if_pfsync.c	pfsync v5 compressed update; DragonFly zeroes sp/up.
+855cbf87cc	2010-06-27	NA		-	DIOCCHANGERULE regression from post-4.7 address pool removal.
+709e8610e5	2010-06-27	NOTFIX		pf.c:7077	Comment; DragonFly's !n check is equivalent.
+a24529de4e	2010-06-30	NA		pf_ioctl.c:1239	Duplicate pf_rtlabel_add after pf_addr_setup change; DragonFly calls it once.
+41b18b7efa	2010-07-02	NOTFIX			m_copyback API change.
+5600ceb1b4	2010-07-09	NA		if_pfsync.c	pfsync v5.
+269a21860d	2010-07-25	NA		if_pfsync.c	pfsync v5 loop braces.
+ef4bccd750	2010-08-05	NA		-	pf_icmp_mapping not in DragonFly.
+859d5ed4e9	2010-08-07	NOTFIX			panic string.
+72d1fa51d6	2010-09-21	NOTFIX			pflog overhaul (behaviour change, logs translated addresses).
+d7f107b3c7	2010-09-21	NOTFIX			Copyright.
+5bb4e92e3c	2010-09-21	NA		-	pflog_bpfcopy (from pflog overhaul).
+6df9b83b01	2010-09-22	NOTFIX			Whitespace/refactor.
+cf5fe7fa16	2010-09-24	NA		-	rdomains.
+2551ddbafe	2010-09-30	NOTFIX			Logging.
+04523091a1	2010-12-15	NA		pf_ioctl.c:1168	DIOCADDRULE pf_rule_copyin errata; already reviewed separately per brief (skipped).
+0b25aa5597	2011-01-10	NA		-	Global pf_hdrs not in DragonFly (stack locals).
+fa9a085e94	2011-01-11	AFFECTED	low	pf.c pf_test done: path; pf_test_rule	IPv4 options are only checked after pf_test_rule created state; a dropped packet with options still creates state, letting later option-less packets of that flow pass via state.
+da128df59c	2011-01-19	NA		-	DragonFly pfil wrappers only free *m if non-NULL; no use-after-free.
+ca040a55b1	2011-01-20	NOTFIX		pf_norm.c:487	Reason accounting; too-big check present.
+476042822b	2011-02-01	AFFECTED	medium	pf_norm.c:1264 pf_normalize_ip6	u_int32 plen - off - sizeof(frag) wraps when plen < off+8: with scrub, valid small IPv6 fragments are dropped and slightly oversize ones pass.
+0fb0da3d3d	2011-02-05	NA		-	pf_setup_pdesc; DragonFly has hdrlen=0 for unknown protos.
+de5c2bfb74	2011-02-06	NOTFIX			Follow-up moving cross-family drops (errata code), refactor.
+1b42bb2ec6	2011-02-23	AFFECTED	medium	pf.c:5495,5568,5638,5692,5734 pf_test_state_icmp	didx branches pass oa=NULL ("XXX Inbound NAT?"), so ICMP errors for rdr/nat flows keep untranslated outer address; line 5734 rewrites pd2.src instead of pd2.dst.
+f1030b202f	2011-03-05	NOTFIX			Redundant check removal.
+17831a2c29	2011-04-04	NOTFIX			Checksum update removal (optimisation).
+b88aeb3d1f	2011-04-04	NOTFIX			Same.
+e0426537cc	2011-04-04	NOTFIX			Checksum code refactor.
+1f110531fa	2011-04-05	FIXED		pf.c:6392	DragonFly pf_check_proto_cksum returns 0 for CSUM_DELAY_DATA.
+101b31cc9d	2011-04-07	NA		-	Regression introduced by e0426537cc.
+76fd32f7b4	2011-04-19	NOTFIX		pf_ioctl.c:925	NULL ptr_array only when rcount==0 (empty list); DragonFly allocates M_WAITOK.
+2e01199418	2011-05-10	NA		if_pfsync.c	pfsync deferral not in DragonFly.
+3296111e59	2011-05-25	NA		-	Revert of post-4.4 change.
+3e14320c4f	2011-06-02	AFFECTED	high	pf_ioctl.c:397 pf_rm_rule	Tables (incl. overload_tbl) detached on rule removal when states_cur==0 even if src_nodes>0; later pf_rm_rule(NULL) from src-node purge detaches overload_tbl again (pointer not cleared) -> refcount underflow, table may be destroyed while referenced by the new ruleset (use-after-free on reload with overload tables).
+b664558cb9	2011-06-02	AFFECTED	medium	pf.c:1438 pf_purge_expired_src_nodes	Checks max_src_nodes<=0 instead of src_nodes<=0: removed rules with max-src-nodes are never freed (rule, tag, kif, table refs leak); rules without it call pf_rm_rule early (harmless, it rechecks).
+78d25123ea	2011-06-23	NA		-	pf_setup_pdesc post-4.4.
+20fca4fcc4	2011-07-01	NA		-	pf_headers union post-4.4; DragonFly pulls only icmp6_hdr and has no ND/MLD parsing.
+1d2240748b	2011-07-04	NA		-	rh_cnt/pf_setup_pdesc post-4.4.
+04c69899a7	2011-07-07	NOTFIX		pf.c:4332 pf_test_fragment	Redesign folding pf_test_fragment into pf_test_rule (match-rule era); DragonFly's 4.4 pf_test_fragment unchanged.
+d68283bbf0	2011-07-07	NA		pf_norm.c:1164	Merges pf_setup_pdesc/normalize loops (post-4.4); DragonFly still drops jumbo, behaviour same as 4.4.
+e4fc4bddb9	2011-07-08	NA		pf_table.c:2145 pfr_pool_get	The endless loop came from the "try looping" wrap-to-idx-0 code added after 4.4. DragonFly's pfr_pool_get returns 1 when ke==NULL and idx only increases, so it cannot loop.
+7ce93f3346	2011-07-09	AFFECTED	high	pf.c:5600-5650 (inner ICMP/ICMPV6 cases in pf_test_state_icmp); pf.c:5333/5350 pd2.ip_sum	pd2.af comes from the outer packet, and the inner case IPPROTO_ICMPV6 (or ICMP) never checks it. Given a translated (wire!=stack) state for IPv4 proto 58 or IPv6 proto 1, pf_change_icmp(...,AF_INET6) writes 16-byte addresses into the 20-byte stack struct ip h2 (stack overflow, then h2_6 stack garbage is copied into the packet), or pf_change_icmp(...,AF_INET) dereferences pd2.ip_sum==NULL. Today the unfixed 2009 ICMPv6-in-IPv4 errata (no af check in pf_test_rule translation at pf.c:3840/3861, no proto-58 drop in pf_test) panics first, at state creation. A break-style errata fix, or a state from pfsync or DIOCADDSTATE, makes this reachable. Fix it together with the errata.
+3a68afc70b	2011-07-22	NOTFIX			Comment typos.
+90b3c57e94	2011-07-23	NA		pf.c:5352 (inline v6 header walk)	Swaps in pf_walk_header6(), which DragonFly doesn't have. The icmp6-too-big handling for reassembled v6 fragments depends on v6 reassembly, which DragonFly also doesn't have.
+8ca826b851	2011-07-24	NOTFIX			Moves the OS-fingerprint check inside the 2011 rule-loop rewrite. DragonFly's pf_osfp_fingerprint already requires TCP.
+96909b1162	2011-07-28	FIXED		pf_if.c:810 pfi_skip_if	DragonFly compares with strcmp() (commit 1f4644306e "Fix 'set skip on' for interface groups").
+42af0bf3e4	2011-07-29	NA		pf.c pf_map_addr	Weighted round-robin (pfrkt_refcntcost) came after 4.4.
+9c874c64ac	2011-09-17	NA			pd->nsaddr/ndaddr and pf_setup_pdesc came after 4.4.
+94b88d7ed8	2011-09-18	NOTFIX			Format-string widths.
+110e53770d	2011-09-19	NOTFIX			Refactor that moves off/hdrlen into pdesc.
+fb75e2fc14	2011-09-20	NOTFIX			Removes dead af switch defaults.
+eb24aab170	2011-09-21	NOTFIX		pf.c:6682,7092	Hardening: early th_off/ulen checks. In DragonFly a bogus th_off only distorts p_len, and the TCP window check then drops the packet, so no bug.
+83ff067218	2011-09-22	NOTFIX			Whitespace.
+97326e01c9	2011-10-13	NA			af-to/NAT64 feature.
+c4a7c7154e	2011-10-20	NA			pfsync v5 pfsync_in_upd.
+7dde5f4db5	2011-10-21	NA			icmp6 id translation came after 4.4 (DragonFly doesn't NAT icmp6 ids).
+ed06a821bc	2011-10-21	NA		if_pflog.c:296	pflog_bpfcopy doesn't exist. DragonFly uses bpf_mtap_hdr.
+f71f45bb02	2011-10-31	FIXED		if_pfsync.c:206	pfsync_clone_destroy already does callout_stop(&sc->sc_bulkfail_tmo).
+ccdf19f349	2011-11-16	NA		if_pfsync.c:1033	DragonFly's SIOCSIFFLAGS never requests a bulk update.
+737d6da5eb	2011-11-27	NA			spl/deferral race in the v5 pfsync clone destroy. DragonFly's pfsync is the 4.4 version and is token-based.
+d00fc39b01	2011-11-28	AFFECTED	low	pf.c:1346; pf_ioctl.c:1690; if_pfsync.c:405	PFTM_UNTIL_PACKET is still accepted by DIOCADDSTATE (root only). pf_state_expires returns 0 for it, so the state is purged at once, and pfsync_state_import reads r->timeout[PFTM_UNTIL_PACKET], past the end of the array (stays inside struct pf_rule).
+fc302162c0	2011-12-12	NA			af-to with match rules.
+b96cc44e9e	2011-12-19	NA			ICMP direction check (pf_icmp_state_lookup) and af-to came after 4.4.
+8b45f36762	2012-01-13	NA			pf IPv6 reassembly (pf_reassemble6).
+dfff4707a1	2012-01-16	NA			pf_walk_option6/pf_walk_header6 came after 4.4.
+a293f40587	2012-01-17	NOTFIX			Whitespace.
+3230e62590	2012-01-26	NA			pf_walk_header6 came after 4.4. DragonFly's inline walk masks with IP6F_OFF_MASK in network order, which is correct.
+f3805d0fe5	2012-01-26	NOTFIX		pf.c:6635,6977	Normalization refactor. DragonFly drops on non-PASS and doesn't use a NULL mbuf.
+7b5712b8f7	2012-01-27	NA			pflog_bpfcopy doesn't exist in DragonFly.
+f1029a736a	2012-02-03	NOTFIX			Build fixes for !INET6.
+2633ae8c4c	2012-02-05	NA			ICMPv6 direction check came after 4.4.
+b7a1b0f614	2012-04-03	NOTFIX			Moves state export code from pfsync into pf.
+5f8d4e81c3	2012-04-11	NA			OpenBSD suser() p_acflag argument.
+e0261a74cd	2012-06-28	NA			pfsync syncdev link-state hooks came after 4.4.
+36582347da	2012-06-30	NA			pfsync link-state demotion came after 4.4.
+c495b7d2c6	2012-07-07	NA			Restores DIOCKILLSTATES semantics after the 2011 NAT rewrite. DragonFly predates that rewrite.
+a5bef05786	2012-07-07	NOTFIX			Renames prio to set_prio.
+6430147341	2012-07-10	NOTFIX			Adds the PFSTATE_SCRUBMASK define.
+3d0247e0e8	2012-07-10	NA			af-to ICMP length.
+5385966571	2012-08-30	NA			ICMP direction check came after 4.4.
+08263cb1b7	2012-09-18	NA			prio came after 4.4.
+5ed988c1dd	2012-09-20	AFFECTED	medium	pf_norm.c:118-123 (limits commented out), pf_norm.c:966; pf_ioctl.c:241	DragonFly enforces no fragment limit at all. The pool hard limits are commented out, frents are kmalloc(M_NOWAIT), pf_flush_fragments runs only when kmalloc fails, and PF_LIMIT_FRAGS is never checked. With scrub (reassembly) on, a remote fragment flood can pin mbuf clusters for the 30 s frag timeout until mbufs run out.
+41ca043403	2012-10-09	NA			pfsync link-state hook leak; the hooks came after 4.4.
+5e6d0011f6	2012-10-30	AFFECTED	medium	pf.c (17 uses, e.g. pf_state_expires pf.c:1344, state->expire = time_second), if_pfsync.c, pf_norm.c, pf_table.c	State, src-node and fragment expiry use time_second, which is wall-clock in DragonFly and steps with settime/ntp (kern_clock.c:756); time_uptime is the monotonic clock. A forward step (e.g. a Pi with no RTC syncing after boot) expires every state at once and drops established connections. A backward step keeps states alive until the clock catches up.
+b69257a87b	2012-11-01	NOTFIX			Checksum offload rewrite (feature).
+0f91ce4066	2012-11-23	NA			The sns[PF_SN_MAX] array API came after 4.4. DragonFly's pf_map_addr takes a single **sn.
+3f91536217	2012-12-29	AFFECTED	medium	pf.c:2716-2730 pf_map_addr	With sticky-address, the cached src node raddr is reused without checking that it is still in the pool, table or dynamic interface address. After an address change (e.g. pppoe/DHCP on "nat ... -> (if) sticky-address") new connections from that source keep being translated to the stale address until the src node expires.
+4117457898	2013-02-18	AFFECTED	low	pf_table.c:684 pfr_clr_astats	pfr_clstats_kentries(&workq, 0, 0) is passed tzero=0, so DIOCRCLRASTATS stamps the epoch as the cleared time. Cosmetic.
+70ff79155f	2013-03-11	NOTFIX			New "translation" counter.
+a67c559c2f	2013-03-27	AFFECTED	low	pf_ioctl.c:1639-1645 DIOCKILLSTATES	srcport and dstport are both sk->port[0] in both directions, so killing states by port range matches the wrong port. pfctl -k doesn't normally pass ports.
+61e99e92eb	2013-03-28	NOTFIX			Cast cleanup.
+c701baa71b	2013-05-10	NA		pf.c:1060,4250	In 4.4 the packet is translated before pf_state_insert, and DragonFly reads s->key[] (not skw/sks) after insert, so the stale-pointer path doesn't exist.
+1bafeeb25a	2013-06-01	NOTFIX			Moves prototypes.
+32a028bff7	2013-06-03	AFFECTED	high	pf.c:2501-2565 pf_step_into_anchor/pf_step_out_of_anchor; pf.c:148 pf_anchor_stack	Same 4.4 logic. Stepping into any anchor resets *match=0, and anchor->match is set only for wildcards, so a match made before or in a sibling nested anchor is lost and "anchor X quick" isn't honoured. Later rules then decide the packet (block inside a quick anchor can be overridden by a later pass = filter bypass). In translation (match==NULL), f->child->match set from filter evaluation of a nested wildcard reaches *match=0, a NULL deref. DragonFly-specific: pf_test runs concurrently under a shared pf_token, but pf_anchor_stack[64] and anchor->match are globals, so concurrent anchor evaluation on several CPUs corrupts each other's stack frames.
+effb230021	2013-06-03	NOTFIX			Restores a struct member for pfctl.
+76c963deae	2013-06-03	NA			Regression from the 2013 pf.c 1.827 rewrite.
+17f4816165	2013-06-04	NOTFIX			pf_change_ap refactor.
+14255d4d87	2013-06-04	NOTFIX			Adds a pdesc checksum pointer.
+f6cfeb8e09	2013-06-04	NOTFIX			Folds pf_test_state variants together.
+a9e7ebb0d5	2013-06-17	NOTFIX		pf.c:2075; pf_norm.c:1918	Hardening; the commit itself says overflow can't happen. th_off<=15 bounds hlen at 40 = MAX_TCPOPTLEN.
+96fa270faa	2013-06-26	NA			Match rules.
+e3f16dca2a	2013-06-26	NOTFIX			Checksum rewrite (feature).
+ddb7828bc6	2013-08-07	NA			pfsync v5 pfsync_in_upd.
+aadfe27977	2013-10-01	NOTFIX			Format strings.
+9339be08da	2013-10-09	NA			Match-rule ruleitems.
+e044b7e28f	2013-10-21	NA			pf_translate/pf_check_proto_cksum came after 4.4.
+a1b9f9037a	2013-10-22	NA			pf_cksum came after the checksum rewrite.
+8c385beeb8	2013-10-23	NA			af-to icmp translation.
+7a304f30d6	2013-10-23	NA			nat64 inner UDP path.
+5d4200d304	2013-10-28	NA			nat64 (af-to) inner TCP/UDP path.
+19bf58d7d5	2013-11-13	AFFECTED	low	pf_ioctl.c:2884 DIOCGETSRCNODES	bcopy(n, pstore) copies the RB_ENTRY pointers and the kif pointer to userland without zeroing them: a kernel address leak, root/pf-device only.
+d285ff798b	2013-11-15	NA			pf_pkt_addr_changed / pcb linking (#if 0 in DragonFly).
+13c9281b02	2013-11-15	NA			Revert of the above.
+ef08276dfe	2013-11-18	NA			prio in match rules.
+6e7cabcc47	2013-11-18	NA			pfsync_syncdev_state came after 4.4.
+ff57f3f5fd	2013-12-22	NOTFIX			Makes osfp strings unsigned.
+4be478ce5d	2014-01-21	NOTFIX			Feature: "any" interface match.
+095b4e20b1	2014-01-23	NA			Checksum counters after the checksum rewrite.
+c011a4aa8b	2014-01-24	NA			Checksum counters after the checksum rewrite.
+3c23016fb7	2014-01-25	NA			pf_check_proto_cksum came after 4.4.
+f8c66b824c	2014-02-04	NOTFIX			Pool names.
+e7ad246319	2014-04-21	NOTFIX			Removes NULL casts.
+229ef2df43	2014-07-13	NA		pf.c:5698	The lost m_copyback was a 2013 regression. DragonFly still copies h2_6 back in the inner ICMPv6 case.
+249bc5f3a3	2014-07-13	NA			pf IPv6 reassembly and refragmentation.
+9dd330a2b7	2014-08-12	NA			pf_purge_rule (once rules).
+247e78d2b9	2014-08-12	AFFECTED	low	pf.c:2513 pf_step_into_anchor, pf.c:2562	*a is set only at depth 0, so with nested anchors the top-level anchor rule (not the innermost) gets its counters bumped and is recorded as s->anchor. Statistics only.
+df4df0681a	2014-08-14	NOTFIX			Log strings.
+88e958dae4	2014-09-08	NA			pflog_bpfcopy doesn't exist in DragonFly.
+8d40530c7a	2014-10-10	NOTFIX			Comment typo.
+27ae666c98	2014-10-14	NOTFIX			Replaces RTFREE with rtfree.
+12f2d0e223	2014-11-11	NA			Needed only after the checksum rewrite. DragonFly fixes ICMPv6 checksums incrementally (pf_change_a6).
+ac3ba07ea6	2014-11-23	NOTFIX			free() size argument.
+3c68775856	2014-12-17	NOTFIX			Field rename.
+d9e07e8a39	2015-01-06	NA			pf_postprocess_addr (least-states) came after 4.4.
+f61b1efcce	2015-02-12	NOTFIX			Changes log(matches) semantics.
+7407027e39	2015-02-14	NA			prio.
+1e5363b9b1	2015-02-15	NA			prio.
+c24131e09b	2015-02-20	NA			Queue ioctl (new queueing).
+94364cc542	2015-03-16	NA			pcb linking (#if 0).
+1faf2f7865	2015-04-09	NA			PFRKE_COST/ROUTE kentry types came after 4.4.
+e3048d1648	2015-04-17	NA			The 2011 pf_join_fragment and IPv6 reassembly. ip_input trims IPv4 padding before pfil.
+fcf0d61153	2015-04-29	NA			Follow-up to e3048d1648.
+22d720b9d0	2015-05-11	NA			pf_state_rm_src_node (src node list) came after 4.4.
+c30ec822b8	2015-06-03	NA			Random/source-hash pools with tables came after 4.4. DragonFly supports tables only for round-robin.
+ba4138390b	2015-06-07	NOTFIX		-	unhandled_af() panic helper; refactor/sanity, no behaviour fix.
+d0aa91b1f3	2015-07-08	NA		-	IPsec clearing pf statekey/inp after address change; inp<->statekey linking (pf_inp_link) is #if 0 in DragonFly.
+0928402623	2015-07-15	NOTFIX		-	m_freem(NULL) style cleanup.
+525a84992d	2015-07-16	NOTFIX		-	radix rn_match never returns RNF_ROOT; removes caller checks, DragonFly callers keep their own checks.
+89355f59ba	2015-07-17	NOTFIX		-	Indentation only.
+9b00340fee	2015-07-18	NOTFIX		-	af checks unified into switch + unhandled_af; refactor.
+454162ba1c	2015-07-19	NOTFIX		pf.c:1424,1460; pf_ioctl.c:397	unsigned '<= 0' vs '== 0'; same semantics for u_int32_t counters, style only.
+899b02c730	2015-07-19	NA		pf_ioctl.c:1137-1205	Leak in pf_rule_copyin error path; DragonFly DIOCADDRULE bcopies the rule and its early EAFNOSUPPORT/kif failure paths free before any reference is taken.
+99192ae214	2015-07-19	NA		-	match_rules rule_item list (match rules, 4.6+) not in DragonFly.
+443353dace	2015-07-20	NOTFIX		-	Adds panics on default af paths; sanity only.
+8972f59e24	2015-08-03	NA		-	pf_postprocess_addr (least-states, pf_lb.c) does not exist in DragonFly.
+98afcbd27d	2015-09-04	NOTFIX		-	rn_init() key length API change.
+09d936d6f3	2015-09-11	NOTFIX		-	ip6_output argument removal.
+184d60c478	2015-09-11	NOTFIX		-	rtfree(NULL) cleanup.
+f4e2f43669	2015-09-12	NA		-	pf_translate_af (af-to) M_PREPEND UAF; af-to absent.
+d07f096bf8	2015-11-03	NA		pf_table.c:459-466	UAF only in post-4.4 code after pfr_destroy_kentry (PFRKE_COST/winfo); DragonFly's else-branch never touches p after destroy.
+620d3ea679	2015-11-12	NOTFIX		-	ph_flowid rename.
+f25274e4c5	2015-12-05	NOTFIX		-	Pass reason pointer into pf_test_rule; robustness refactor (log reason), DragonFly pf_test_rule has different signature.
+2aac11ee73	2015-12-06	NOTFIX		-	Remove duplicate pf_change_a6.
+57466c1f51	2016-01-25	NA		-	pf_state_key refcount leak; state-key refcounting (5.8+) absent, DragonFly mbuf statekey is an unrefcounted pointer.
+4fcae7ea3c	2016-01-26	NA		-	pfsync import PF_REF_INIT on state keys; no refcnt in DragonFly.
+723b774913	2016-03-04	NA		-	KASSERT statekey NULL + pf_pkt_addr_changed in tunnels; refcounted statekey model absent.
+85878d4d88	2016-04-07	NA		-	Same statekey assertion work (refcount model).
+c85e196926	2016-05-03	NA		-	Same statekey assertion work (refcount model).
+42fa02929c	2016-06-07	NOTFIX		-	Style: continue in empty loops.
+3cd642e673	2016-06-21	NOTFIX		-	Extra debug log in pf_state_key_attach.
+4f8cfed0f1	2016-07-19	NOTFIX		-	Comment removal.
+cb6cf9adf0	2016-08-17	NA		-	Checksum modification rewrite (pf_cksum_fixup/pf_patch_*) on top of 5.x checksum offload work; DragonFly keeps 4.4 incremental pf_change_a/pf_cksum_fixup.
+b9b94518b5	2016-09-22	NOTFIX		-	Indentation.
+1bf96e4c5a	2016-10-06	NOTFIX		-	Comment removal.
+50188ace62	2016-10-18	NA		-	pf_change_icmp_af checksum (af-to).
+6679bb1581	2016-10-20	AFFECTED	low	pf.c:4994-5012 (pf_test_state_tcp)	No challenge ACK for a SYN that hits an ESTABLISHED state: a peer that rebooted and reuses the same port (e.g. NFSv3) gets its SYNs dropped as bad state until the state times out, instead of resyncing with a challenge ACK (RFC 5961 behaviour). Not a security issue.
+7c6e64c4fb	2016-10-28	NA		-	once rules absent.
+17ea4b2bcd	2016-11-17	NA		-	Hop-by-hop-after-fragment check in pf_walk_header6 for pf IPv6 reassembly (5.0+); DragonFly pf does no IPv6 reassembly, and the stack reassembles.
+f0f63321f2	2016-11-21	NA		-	RFC 5722 overlap handling in pf_reassemble6; absent.
+266d31c57a	2016-11-22	NA		pf.c:3386-3392	pf_socket_lookup on uninitialised union header buffers; DragonFly uses pd->hdr pointers that stay NULL for fragments, and pf_socket_lookup checks for NULL.
+96e63e8984	2016-11-28	NA		-	af-to PMTU/traceroute.
+70f5f3e3dd	2016-12-23	NOTFIX		-	Whitespace.
+68d5ab4417	2016-12-23	NOTFIX		-	__func__ in debug prints.
+878ec36ea7	2016-12-28	NA		pf.c:6038	rtisvalid in pf_route; DragonFly route-to does not rtalloc at all (if_output with NULL rt), different routing code.
+4f7fcb0b3c	2016-12-28	NA		-	pf_find_state pkt_sk validity (refcounted statekey model).
+4b41ce63a3	2016-12-28	NOTFIX		-	Whitespace.
+bca7f9b133	2016-12-29	NOTFIX		-	__func__ in panics.
+a324973b48	2016-12-29	NA		-	pf_refragment6 absent.
+8f50be26ef	2017-01-25	NOTFIX		-	pr_input signature change.
+3a1c295ed4	2017-01-30	NA		-	pf_consistency_lock -> NET_LOCK (OpenBSD MP locking).
+56a5bba316	2017-02-08	NA		-	pf_postprocess_addr (pf_lb.c least-states) absent.
+d49b121238	2017-02-09	NOTFIX		-	yield() idiom change.
+9b1ed56328	2017-02-14	NOTFIX		-	sched_pause conversion.
+54941f8c23	2017-03-09	NA		-	Adaptive-timeout overflow: errata already reviewed separately (DragonFly rewrote adaptive timeouts in 2019).
+ea0f2f073a	2017-03-11	AFFECTED	medium	if_pfsync.c:1089-1156 (SIOCSETPFSYNC), uses at 489-493,1197,1375	pfsync keeps sc_sync_ifp (and imo_multicast_ifp) as a raw ifnet pointer with no detach hook or reference. Destroying the syncdev (e.g. a vlan/clone) leaves a dangling pointer that pfsync_sendout/setmtu dereference: use-after-free/panic on local admin action.
+c8915b1edf	2017-04-05	NA		-	memset before counters_read in pfsync sysctl; DragonFly has no counters_read/pfsyncstat sysctl path of this form.
+66736630ce	2017-05-16	NOTFIX		-	splsoftassert -> NET_ASSERT_LOCKED.
+5e4ad307dc	2017-05-20	NA		-	ctx.tag init in 2015 pf_test_rule/ctx rewrite; regression not in DragonFly.
+9f98372a33	2017-05-23	NOTFIX		-	Move length check in pf_pull_hdr; no behaviour change.
+22ef11432c	2017-05-28	AFFECTED	low	pf.c:5327-5330 (pf_test_state_icmp)	Inner IPv4 header of an ICMP error is not checked for ip_hl >= 5 (and AH not skipped). With ip_hl < 5, off2 points inside the inner IP header, so state lookup/translation reads ports from the wrong bytes. Bounded by pf_pull_hdr, so no memory issue; it just gives wrong state matching for crafted ICMP.
+225070094e	2017-05-28	NOTFIX		-	Whitespace.
+a44a24888a	2017-05-30	NOTFIX		-	Comments.
+36c0109eae	2017-06-19	NOTFIX		-	m_freemp() helper; no bug fixed in pf.
+b8d05a73c6	2017-06-21	NA		-	sk->inp detach ordering (inpcb linking, refcounts).
+4b71a68eb3	2017-06-26	AFFECTED	low	pf_norm.c:282-300 (pf_find_fragment)	No stale-fragment limit per (src,dst,proto): with the 16-bit IPv4 ID reused at high rates, old fragments can be reassembled with a newer packet of the same ID (RFC 4963). The OpenBSD fix relies on the post-2011 pf_frnode structure, so a port would need adapting. Hardening for scrub reassembly.
+8bb290f6ae	2017-06-28	NA		-	FQ-CoDel/HFSC queueing absent.
+425f1cf27b	2017-07-12	AFFECTED	medium	pf.c:3005-3049 (pf_get_sport)	u_int16_t tmp loop: 'tmp <= high' is always true when high==65535 (the default NAT range 50001:65535 and ICMP's 1:65535), and 'tmp >= low' is always true when low==0. tmp wraps, so when the range is used up for a destination, NAT picks ports outside the configured range, and if every port is taken it spins forever in the packet path (hang).
+b28abc6437	2017-07-19	NA		-	FQ-CoDel/HFSC checks.
+2a9429a897	2017-08-16	NA		-	pfra_type/PFRKE_* kentry types (5.x) absent; DragonFly pfr_create_kentry has a single kmalloc type.
+94334c667c	2017-11-20	NOTFIX		-	Assertions/const for MP prep.
+511f7f2b9e	2017-12-01	NOTFIX		-	in_pcblookup_listen parameter simplification.
+441055dec2	2017-12-04	NOTFIX		-	New policy: drop ND packets with hlim != 255 (hardening; DragonFly nd6 checks hlim for local delivery).
+36e59af023	2017-12-24	NA		-	pf_state_key_link_inpcb (inp linking #if 0).
+809d3a3e7e	2018-01-09	NOTFIX		-	Clone create M_WAITOK.
+51a22f9bf3	2018-01-10	FIXED		pf.c:6186,6340	pf_send_icmp consistency; DragonFly pf_route/pf_route6 already skip the ICMP for dup-to. Only a stats counter differs.
+18421856bb	2018-01-15	AFFECTED	medium	pf.c:6038-6110 (pf_route), 6230ff (pf_route6)	route-to/reply-to on inbound packets forwards without decrementing TTL/hop limit. Misconfigured or looping route-to paths circulate packets without TTL expiry (only the pf.routed>3 counter limits re-entry), and traceroute misses the hop.
+9f7515428f	2018-01-16	AFFECTED	low	pf.c:6038-6175 (pf_route)	Locally generated packets sent with route-to keep the source address picked for the original route, which can be 127.0.0.1/::1, so loopback-sourced packets leak onto the wire. Edge case.
+e66ff883f0	2018-02-06	NA		-	syncookies absent.
+21b1f051a0	2018-02-07	NA		-	syncookie counters.
+73e0536f0e	2018-02-18	NA		-	pf_match_rule anchor save/restore: regression from the 2015 pf_test_rule rewrite, not in DragonFly.
+f1c95413b9	2018-03-06	NA		-	pf_state_key_link_reverse assertion (refcount model); DragonFly's unrefcounted reverse link has no assert.
+cc141bdba5	2018-03-28	AFFECTED	low	pf_table.c:1172-1177 (pfr_add_tables)	DIOCRADDTABLES with the same new table twice in one request: the second pfr_create_ktable result is skipped without pfr_destroy_ktable, so the ktable (and its radix heads) leak. Root-only.
+9e77a24bfc	2018-04-05	FIXED		pf_ioctl.c:745-880,2783	Explicit PF_TRANS_RULESET check; DragonFly's 4.4 pf_begin/rollback/commit_rules and DIOCXCOMMIT bound-check rs_num against PF_RULESET_MAX.
+c0d6d65daa	2018-04-13	NA		-	HFSC/pf_queue leaks (new queueing).
+5b188d72ee	2018-04-24	NOTFIX		-	Typo in error message.
+c3427cc25a	2018-04-24	NA		pf_ioctl.c:1413-1440	DIOCCHANGERULE pool_put vs pf_rm_rule kif leak; DragonFly's EAFNOSUPPORT paths come before pfi_kif_ref, so nothing leaks.
+388c1b2857	2018-05-10	NA		-	Refinement of 9f7515428f (loopback-src rewrite), which DragonFly lacks; see that row.
+3f2d79b34b	2018-06-04	NA		-	pf_set_protostate (2018) absent.
+672fea2ccb	2018-06-18	NOTFIX		pf.c:3501-3580	TCP option parsing refactor (pf_walk_option); DragonFly's 4.4 pf_get_wscale/pf_get_mss are bounds-safe, only looser about option lengths.
+d1b124b3fd	2018-07-10	NA		-	pf_set_protostate half-open counter (syncookies era) absent.
+40e42c82e5	2018-07-11	NOTFIX		-	__func__ in panics.
+febc2a6ec5	2018-07-22	NOTFIX		-	Prototype fix.
+1d5480e517	2018-09-04	NA		-	Fragment hole counting in the 2011 pf_frent rewrite.
+1a0c761e8e	2018-09-08	NA		-	Fragment queue buckets (2011 rewrite).
+43fdd32499	2018-09-10	NA		-	Fragment queue limit per bucket (2011 rewrite).
+c1746f11b0	2018-09-10	NA		-	m_removehdr in pf reassembly (2011 rewrite).
+671f98448e	2018-09-10	NA		-	syncookies.
+f02cb2e83c	2018-09-10	NOTFIX		-	m_calchdrlen refactor.
+d3e8a6be3a	2018-10-03	AFFECTED	low	if_pfsync.c:195-225 (pfsync_clone_destroy)	Destroy uses non-blocking callout_stop() (no interlock with in-progress handlers) and then kfree(sc); a pfsync_timeout/bulk/bulkfail callout running at the same time uses sc after free. Race on interface destroy, root-only.
+6106643cec	2018-11-15	NOTFIX		-	Debug message adds direction.
+55038654e1	2018-12-27	NOTFIX		-	main-ruleset equality checks; clarity only.
+4c82f4125d	2019-02-18	NOTFIX		pf_ioctl.c:1724-1767,2848	ps_len/psn_len int->size_t; in DragonFly a negative length only lifts the limit on a user buffer that copyout checks, no kernel overflow.
+293884981e	2019-02-28	NA		-	pf_reassemble6 absent.
+0db42a1faf	2019-03-20	NA		-	ICMP outer-dst vs inner-src check: errata (2019) already reviewed separately.
+1c2f8232eb	2019-07-09	NA		-	src-node kif reference (2019 feature).
+fa5da0913a	2019-07-11	NA		-	NULL kif in pf_insert_src_node (2019 src-node kif ref).
+8e5b33d312	2019-07-18	NA		-	once rules.
+4d508ee4da	2019-08-26	NA		-	pf_purge_expired_states with pf_state_ref/unref (MP refcounts); DragonFly purge differs.
+d04cdf616e	2019-10-17	NOTFIX		-	-1 for invalid uid/gid.
+3a2a944f03	2019-11-18	NA		-	addrhook task struct leak (OpenBSD task-based hooks).
+f6949e646d	2019-11-26	NA		-	WITH_PF_LOCK/NET_TASKQ.
+4804479228	2020-01-08	NA		pf_ioctl.c:1825-1875	DIOCNATLOOK unknown af reached unhandled_af() panic; DragonFly has no unhandled_af and PF_AZERO/PF_ACPY/RB compare don't panic on a bogus af.
+f0da91f326	2020-04-11	NA		-	PFSYNC_DEBUG format (pfsync v5).
+de721aa409	2020-04-11	NA		-	PFSYNC_DEBUG KASSERT (pfsync v5).
+3d97bff142	2020-04-19	NA		pf_ioctl.c:1167-1270	p.tbl not cleared in pf_rule_copyin/pf_pool_copyin. DragonFly has no copyin helpers; pf_addr_setup always runs before pf_rm_rule and sets p.tbl for TABLE addresses. (The related user-pointer issues, overload_tbl and p.dyn on dynaddr setup failure, belong to the already-reviewed 2010 errata class.)
+a7d8badaea	2020-06-04	NA		-	pfr_kentry_byaddr for least-states route-to (5.x).
+9c6ad19ba4	2020-07-21	NOTFIX		-	Rename PF_OPT_TABLE_PREFIX.
+7f1a6fd2a8	2020-07-21	AFFECTED	low	pf_ioctl.c:809-810 (pf_hash_rule_addr)	The ruleset MD5 hashes pfctl optimizer table names (__automatic_*), which are random per load, so pfsync peers' checksums never match. if_pfsync.c:538 then refuses to bind imported states to rules.
+4cb186b825	2020-07-24	NA		-	least-states sticky-address (5.6+).
+511c53b129	2020-07-29	NA		-	least-states follow-up.
+1af47697ef	2020-07-29	AFFECTED	medium	if_pfsync.c:1089-1156	Same root cause as ea0f2f073a: sc_sync_ifp is an unreferenced ifnet pointer that dangles after syncdev destroy (OpenBSD switched to an ifindex).
+e8ee43aaee	2020-08-28	NOTFIX		-	Build fix without bpf.
+cfacd38e88	2020-10-02	NA		-	onrdomain check (rdomains).
+b606633baa	2020-10-21	NA		-	NET_LOCK/PF_LOCK restructuring.
+7f6d2eb851	2020-10-21	NA		-	NULL deref introduced by b606633baa.
+6c8feb5c61	2020-10-21	NA		-	Typo in b606633baa's preallocation.
+4e62cf09d9	2020-12-07	AFFECTED	low	pf.c:4266-4267 (pf_create_state)	synproxy runs for SYNs matching outbound rules too: pf answers a locally originated or forwarded outbound SYN with a forged SYN-ACK toward the inside host, breaking those connections. Needs a 'synproxy state' rule that matches outbound.
+4bd0ce1d82	2020-12-12	AFFECTED	low	pf.c:2691 (pf_map_addr)	unsigned char hash[16] is cast to struct pf_addr * (32-bit accesses); a misaligned access is possible only on strict-alignment targets. Harmless on x86_64/arm64.
+39c2a1337a	2020-12-16	AFFECTED	medium	pf.c:3303-3310 (pf_get_translation RDR); pf_ioctl.c:1137 (DIOCADDRULE)	Port ranges are not validated on rule load. An rdr rule with rpool.proxy_port[0] == proxy_port[1]+1 makes the modulus (proxy_port[1]-proxy_port[0]+1) zero, so the first matching packet triggers a divide-by-zero kernel panic. Root/ioctl-only to install; remote traffic triggers it. Inverted src/dst ranges silently mean all/none ports.
+16b8f7a471	2021-01-04	NOTFIX		-	pfsync_state assignment refactor.
+f6d3bf21b2	2021-01-12	AFFECTED	low	if_pflog.c:266-268 (pflog_packet)	If a socket lookup already happened (e.g. a user/group rule), pflog writes the uid/pid into the header even when the logging rule lacks 'log (user)'. Minor info disclosure to pflog readers.
+e70d9b4245	2021-01-13	NA		sys/net/pf/if_pflog.c:100	DragonFly uses a fixed pflogifs[PFLOGIFS_MAX=16] array with unit bounds check (if_pflog.c:121); no resizable malloc array.
+836d0133ad	2021-01-14	NOTFIX			Build fix for kernels without carp.
+5590171a8d	2021-01-15	NOTFIX		sys/net/pf/pf.c:302	Removes route-to rt_kif bypass in pf_find_state as part of OpenBSD's 2021 route-to rework; in DragonFly's 4.4 design pf_route re-runs pf_test on rt_kif, where the state is tested, so the check is intentional.
+74cd0baeec	2021-01-16	NA			af-to forwarding sysctl check; af-to does not exist in DragonFly.
+2cbebc019f	2021-01-19	NA		sys/net/pf/if_pflog.c	pflog_mtap() (log translated packet, post-4.4) not present; DragonFly logs unmodified mbuf.
+c34fe1b3cf	2021-01-20	NA		sys/net/pf/if_pflog.c	NULL check for pd->src in the post-4.4 'rewritten' pflog header logic, which DragonFly lacks.
+07fecaf2ae	2021-01-27	NOTFIX			Feature: send ICMP unreachable when route-to lookup fails (2021 route-to rework).
+d3e7e8bfaa	2021-02-12	NA		sys/net/pf/pf.c:6230	NULL ifp deref in reworked pf_route6 scope embedding; DragonFly pf_route6 has no scope-embed and checks ifp==NULL first.
+9d239d3fe5	2021-02-19	NA			pfsync deferral code (pfsync v5) not in DragonFly.
+254bd8f225	2021-02-23	NOTFIX			Style: NULL instead of 0.
+2818ef99e3	2021-03-01	NA			ip_fragment mbuf_list refactor; the leak was in pf_refragment6 (IPv6 reassembly, 5.0) which DragonFly lacks.
+43e954e31f	2021-04-27	NA		sys/net/pf/pf.c:1150	MP race on refcounted pf_state_key_link_reverse; DragonFly uses the unrefcounted 4.4 reverse pointers.
+83714fa12a	2021-05-17	NA		sys/net/pf/pf.c:1150	Refcount underflow in refcounted reverse key linking (post-4.4).
+3cc9bc2c41	2021-06-02	NA			pfsync_q_ins KASSERT race (pfsync v5 + parallel forwarding).
+ec01c30cfc	2021-06-23	NA			pfsync_undefer_notify (deferral, pfsync v5) not present.
+db679a193e	2021-06-23	NOTFIX			Optimization: read uptime once in purge loop.
+c97e88384b	2021-11-11	NA			pfi_kif_get preallocation for MP locking; no behaviour change.
+999a6f611a	2021-11-16	NA			Moves pfr_add_addrs allocations out of NET_LOCK/PF_LOCK (MP locking).
+ac7c051c05	2021-11-22	NA			Fixes ordering bug introduced by 999a6f611a (unlocked pfr_add_addrs), not in DragonFly.
+655f980476	2021-12-06	NA			Fixes check in pfi_kif_free() added by c97e88384b; function not in DragonFly.
+38bfd041cb	2021-12-16	AFFECTED	low	sys/net/pf/pf.c:3306-3310 (pf_get_translation PF_RDR)	rdr port mapping divides by (proxy_port[1]-proxy_port[0]+1) with no check; a rule from DIOCADDRULE/DIOCCHANGERULE with proxy_port[0]==proxy_port[1]+1 (no kernel validation of proxy_port) panics with division by zero on the first matching packet. Root-only ioctl.
+035d4f5430	2022-01-24	NA			af-to naf sanity checks; af-to absent.
+21c0b6fa66	2022-02-08	NA		sys/net/pf/pf.c:1284-1300	Div-by-zero cause was OpenBSD's pf_default_rule_new transaction; in DragonFly the only writer, DIOCSETTIMEOUT (pf_ioctl.c:1889), clamps PFTM_INTERVAL 0 to 1.
+2960c8affb	2022-02-16	NA			set prio (5.x priority queueing) not in DragonFly.
+308aaa4040	2022-02-16	NA			pf_lb.c round-robin fallback for regression from a post-4.4 pf_lb change.
+8173f80a4c	2022-02-25	NA			pfsync tdb mutex for parallel forwarding/IPsec.
+c04adf2d4e	2022-03-17	NOTFIX			Comment typos.
+462999584c	2022-03-23	NOTFIX			pfioctl goto-fail refactor, no binary change.
+b3345d3144	2022-04-04	NA			pf_validate_range() (added after 4.4) byte-order fix; DragonFly has no rule port validation at all (see 38bfd041cb).
+c70493106c	2022-04-08	NOTFIX			Macro rename.
+3665335fec	2022-04-14	NA			pfsync mutex IPL for unlocked pf (MP).
+d4308a21b8	2022-04-20	NOTFIX			Retire PFSYNC_DEBUG, enable KASSERTs.
+de97784bae	2022-05-10	NA			Move pfr_add_tables allocations out of PF_LOCK (MP locking).
+b8dc7befe5	2022-05-16	NA			NULL check for pfi_kif_alloc (post-4.4 function); DragonFly pfi_kif_get uses M_WAITOK.
+06331d7eda	2022-05-23	NOTFIX			Whitespace.
+0271abd8e4	2022-05-23	NA			pf_walk_option (IP option checks, post-4.4) not in DragonFly.
+e91a684062	2022-06-07	NA			NULL deref introduced by de97784bae pfr_add_tables rework.
+b54c49ee96	2022-06-13	NOTFIX		sys/net/pf/pf.c:1172	Defensive: skip PFTM_PURGE states in pf_find_state list walk; author states it cannot happen; DragonFly key attach refuses duplicate same-kif states so no hiding.
+669e3a8026	2022-06-28	NA			Syncookies not in DragonFly.
+fa90ac5c78	2022-07-20	AFFECTED	low	sys/net/pf/pf_ruleset.c:226 (pf_create_anchor via DIOCXBEGIN/pf_begin_rules)	Anchors are kmalloc'd (M_PFRS, M_WAITOK) with no limit; repeated DIOCXBEGIN with new anchor names, never committed or rolled back, uses up kernel memory. Root-only (/dev/pf write).
+c2364f2ab3	2022-08-03	NA			pf_lb.c pool fallback/random-pool bias from post-4.4 pf_map_addr changes; DragonFly's 4.4 PF_POOLMASK random selection is uniform.
+6a1c2aef88	2022-08-06	NOTFIX			Netlock macro cleanup.
+027f1a50a5	2022-08-22	NA			PF_FRAG_LOCK around pf_reassemble (MP locking, 2011 frag code).
+a6b8fd29c9	2022-08-30	NOTFIX			in_pcb lookup API rename.
+33c43c6d64	2022-10-10	NA		sys/net/pf/pf_norm.c:1031-1080	Regression from the 2011 pf_norm rewrite; DragonFly 4.4 pf_normalize_ip still fixes ip_sum for no-df/min-ttl/tos/random-id.
+547fa50847	2022-11-05	NOTFIX			Build fix without IPSEC.
+5f17b30aee	2022-11-08	NA			pfsync_insert_state KASSERT race under state rwlock (MP).
+76981aeb2e	2022-11-11	NA			pfsync snapshot (v5+ rewrite).
+bcbed44241	2022-11-11	NOTFIX			Header typo.
+6e91a17356	2022-11-12	NOTFIX			Build fix without pfsync.
+edd74edc67	2022-11-21	NA		sys/net/pf/pf_if.c:764	Bug from OpenBSD's kernel-buffer DIOCIGETIFACES; DragonFly copyouts each kif directly and returns the full count.
+408def72c8	2022-11-21	NOTFIX			RB_FOREACH refactor.
+ec274cfcb6	2022-11-24	NA			Netlock assertion in PF_LOCK.
+bb21efd540	2022-11-25	NA			Revert of NET_LOCK change in pf_purge (MP).
+35751c747c	2022-12-21	NOTFIX			Struct member renames.
+03a727d7dc	2022-12-24	NA			Toeplitz state key hashing not in DragonFly.
+04cdc2f221	2022-12-27	NOTFIX			clang 15 prototype warning.
+acafb14ed9	2023-01-06	NA		sys/net/pf/pf.c:2501	Recursive anchor matching (pf_match_rule, post-4.4) stack overflow; DragonFly uses the iterative bounded pf_anchor_stack.
+0a543725cc	2023-01-12	NA		sys/net/pf/pf.c:6829	Errata 'divert-to port 0 (2023)', already reviewed per brief; skipped.
+ef8a89aa80	2023-01-22	NA			Follow-up to acafb14ed9 anchor stackframe rewrite.
+1fdb608f55	2023-02-07	AFFECTED	low	sys/net/pf/pfvar.h:651-652; usr.sbin/pfctl/parse.y:3403,3424,3335,3380	pf_rule.type/code are u_int8_t but pfctl stores value+1, so 'icmp-type 255' or 'code 255' becomes 256, truncates to 0 and means 'any': a block/pass rule for type/code 255 applies to all ICMP. Needs unusual rules; ABI change to fix.
+3cf8a20e24	2023-02-15	NA		sys/net/pf/if_pfsync.c:1545	pfsync v5 bulk code; DragonFly's 4.4 pfsync_bulk_update checks state NULL (and is never scheduled, see notes).
+745370075c	2023-03-23	NA		sys/net/pf/pf.c:1336	Off-by-one in reworked pf_state_expires(st, stimeout); DragonFly version differs and KKASSERTs timeout < PFTM_MAX, with inputs bounded at pfsync/ioctl entry.
+f3784a7b55	2023-04-28	NA			pfsync_q_del KASSERT (pfsync v5).
+b8646e37c5	2023-05-07	NOTFIX			if_output_ml fragment cleanup (TSO prep).
+003cfddf8c	2023-05-08	NOTFIX			Checksum call placement refactor.
+08f32a0ced	2023-05-08	NOTFIX			Comment formatting.
+c06845b1c3	2023-05-10	NA			Software TSO.
+e8d816753b	2023-05-10	NA			Toeplitz hash in pf_get_sport key; DragonFly has no key hash.
+7d148a5890	2023-05-11	NOTFIX			Remove redundant NULL check.
+55055d619d	2023-05-13	NOTFIX			in_hdr_cksum_out refactor.
+510f4386e1	2023-05-15	NA			Hardware TSO.
+128c3c8c87	2023-05-18	NOTFIX			Lock assertions.
+51d2b5388c	2023-06-05	NA			pfsync_update_state (v5+).
+062cda8b8d	2023-06-30	NOTFIX			M_PF malloc type.
+d2364f6007	2023-07-04	NA			DIOCGETRULE transaction memory leak from 2023 ticket rework.
+95c411ffdb	2023-07-04	NA			Per-device transaction limit for 2023 DIOCGETRULES tickets.
+5ebaba9d29	2023-07-07	NA			LRO/TSO path MTU.
+3705290718	2023-09-07	NOTFIX			Policy tightening: keep-state rules no longer match unsolicited ICMP errors (relies on post-4.4 icmp_dir logic); deliberately incompatible change.
+9d9f4dc6c8	2023-12-01	NA			pf_test vs purge timeout race under per-state mutex (MP).
+938ff1ae9d	2023-12-23	NA			Backout of per-CPU interface counters.
+5851f6d7c0	2024-01-01	NOTFIX			Whitespace.
+e9494cab57	2024-06-21	NA			Anchor stackframe (2023 rewrite) rule number reporting.
+9593dc34da	2024-09-04	NOTFIX			Spelling.
+845086ffb8	2024-09-07	NOTFIX			RBT_ENTRY type fix.
+0d48c46cfe	2024-11-08	NA			af-to ICMP TTL.
+ddee65348e	2024-11-19	NA			pfsync bpf (new pfsync).
+780061c369	2024-12-11	NA			pfsync_encap (new pfsync).
+09380e002e	2024-12-11	NOTFIX			Removes extra DLT_LOOP bpf attachment.
+9915416fe8	2025-02-01	NA			2011 pf_frent fragment queue hole count (pffrag 2025 errata, already reviewed).
+dac07517c7	2025-03-04	NA			af-to ICMP error translation.
+03c532ca70	2025-04-14	NOTFIX			Count m_gethdr failures in PFRES_MEMORY.
+1d7d4b2623	2025-05-11	NA			states_halfopen counter (syncookies, MP).
+85baac7751	2025-05-22	NA			'set limit' via pool hard limits and limit_new (post-4.4 anchor/pool limits); feature change.
+eb252dbb8b	2025-06-09	NOTFIX			Build fix without INET6.
+1df70e8b20	2025-06-23	NA			IPCTL_MULTIPATH sysctl netlock.
+d4391ce71d	2025-08-18	NA			least-states pool type not in DragonFly.
+3a7be1e428	2025-11-13	NA			statelim/sourcelim (2025) not present.
+1c77e27b9a	2025-12-10	NA			SMR in uRPF carp check.
+ce30b7c116	2026-02-02	NA			State/source limiter lock assertion.
+d30dff487b	2026-02-02	NOTFIX			Lookup improvement using direction hint (post-4.4 pf_find_state).
+85ce9d1be8	2026-02-02	NOTFIX			Comment fix.
+961e715b25	2026-04-12	NOTFIX			Rename unused pfsync header field.
+32063577ec	2026-04-12	NA			pf_sourcelim_add error handling (2025 feature).
+f1e37cfa9b	2026-04-22	NA			pfsync timeout vs PFTM_UNLINKED (MP purge); DragonFly unlinks from id tree before PFTM_UNLINKED.
+ac50d6fb3c	2026-05-12	NOTFIX			Revert of KASSERTs in pf_lb.c.
+05fe6c8571	2026-07-09	AFFECTED	low	sys/net/pf/pf_ioctl.c:1167-1258 (DIOCADDRULE), 1440-1490 (DIOCCHANGERULE)	Rule strings from userland (ifname, qname, pqname, tagname, match_tagname, overload_tblname, label) are never NUL-terminated before pfi_kif_get/pf_tagname2tag/pf_qname2qid/pfr_attach_table run strlcpy/strcmp on them, so out-of-bounds kernel reads. Reads stay inside the copied pf_rule. Root only.
+f0f215c11e	2026-07-09	NA			Source limiter (2025) NULL deref.
+02abc46511	2026-07-27	NA			DIOCADDQUEUE (new queueing); DragonFly's ALTQ DIOCADDALTQ has the analogous unterminated strings (see 184056b38b).
+d1628cb0d6	2026-09-08	NA		sys/net/pf/pf_if.c:774	Off-by-one leak from OpenBSD's kernel-buffer pfi_get_ifaces; DragonFly copies out only filled entries.
+184056b38b	2026-09-10	AFFECTED	low	sys/net/pf/pf_ioctl.c:1144,1246 (anchor_call), 1583/1672 (psk_ifname strcmp), 1803 (DIOCSETSTATUSIF strlcpy), 3026-3041 (pfiio_name); if_pfsync.c:331 (sp->ifname via DIOCADDSTATE)	About 40 ioctl string fields are used without NUL-termination checks (anchor_call, psk_ifname, pfioc_if.ifname, pfiio_name, pfsync_state.ifname, ALTQ names): out-of-bounds reads past the field, and past the ioctl buffer for trailing fields such as anchor_call or the 16-byte pfioc_if (stack buffer). Root only. No overflow found: copies are bounded.
+529fc36b29	2026-09-13	AFFECTED	low	sys/net/pf/pf_osfp.c:337 (vs termination at :392)	pf_osfp_add prints fp_class_nm/version/subtype via DPFPRINTF before terminating them (and never rejects unterminated names): out-of-bounds read when pf debug is on. Root only.
+6d56112588	2026-10-07	NA		sys/net/pf/pf.c:7064	DragonFly pf_test6 walks ext headers then pf_pull_hdr bounds-checks the final header; the overrun only crashed via af-to/pf_walk_header6 (post-4.4).
+fcd4e5522e	2026-10-08	NA			IPv4 AH walking in pf_walk_header (post-4.4); DragonFly pf_test does not walk AH.
+446347f52c	2026-10-17	NOTFIX			panic() message newline.
+b6845f5244	2026-10-24	NA			pf_counters_inc vs purge race (MP).
+e6943dc377	2026-10-28	NA		sys/net/pf/pf.c:1055	Missing refcount drop on refcounted state keys; DragonFly keys are not refcounted, detach frees.
+e3f8f51bb4	2026-10-28	NA			pf_refragment6 (IPv6 reassembly) not present.
+a618131867	2026-11-04	NA			Scrub UAF from MP purge vs pf_test race; DragonFly serializes with pf_token/consistency lock and per-cpu ownership.
+7617d5fbec	2026-11-09	NA			af-to statistics.
+cdffeca139	2026-11-10	NA			Syncookies flag.
+874eb7f7b9	2026-11-27	AFFECTED	low	sys/net/pf/if_pfsync.c:331,436-457 (pfsync_state_import)	pfi_kif_get() creates a kif for any ifname, but the cleanup/cleanup_state error paths (max_states reached, alloc failure, pf_state_insert collision) never call pfi_kif_unref(kif, PFI_KIF_REF_NONE), so the kif leaks in pfi_ifs. Needs a pfsync peer or root DIOCADDSTATE.

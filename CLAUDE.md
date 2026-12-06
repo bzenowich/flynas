@@ -110,5 +110,6 @@ development plan), `drive.md` (the Drive data path as built), `drive-ui.md` (the
 client, its tests and the manual phone checklist), `ssl-cert.md` (TLS certificate
 options: vendor survey, Let's Encrypt DNS-01, DNS providers, recommendation),
 `security.md` (plan to bring DragonFly's security up to OpenBSD's: mitigations,
-pledge/unveil, audit, pf/CARP/pfsync, routing daemons, parallel forwarding).
+pledge/unveil, audit, pf/CARP/pfsync, routing daemons, parallel forwarding),
+`security-audit.md` (audit findings: pf differential review against OpenBSD).
 Retired legacy launch/mount scripts live in `attic/`.
