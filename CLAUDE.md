@@ -108,5 +108,7 @@ re-seeds the DB and app catalog only at master start.
 `storage-design.md` (Drive features, chunk store, API, HTTP/3, S3 and the
 development plan), `drive.md` (the Drive data path as built), `drive-ui.md` (the Drive web
 client, its tests and the manual phone checklist), `ssl-cert.md` (TLS certificate
-options: vendor survey, Let's Encrypt DNS-01, DNS providers, recommendation).
+options: vendor survey, Let's Encrypt DNS-01, DNS providers, recommendation),
+`security.md` (plan to bring DragonFly's security up to OpenBSD's: mitigations,
+pledge/unveil, audit, pf/CARP/pfsync, routing daemons, parallel forwarding).
 Retired legacy launch/mount scripts live in `attic/`.
