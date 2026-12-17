@@ -55,7 +55,10 @@ and a measurement plan for the uncertain items.
    `config.txt` has no `arm_boost=1`. Rev 1.4+ boards (all 8 GB boards) are
    rated for 1800 MHz with it. That is +25% / +50% on every CPU-bound path,
    gated only by the power supply and cooling. The user decided on
-   2026-10-14 to stay at 1200 MHz on the current 2.4 A supply.
+   2026-10-14 to stay at 1200 MHz on the current 2.4 A supply. On a 4 A
+   supply (2026-12-17) psutest and the full RAID6 suite (654/0, peak
+   36.5 C in the aluminium case) passed at 1500 MHz with no under-voltage
+   or throttling, and 1500 became the default (`hw.bcmmbox.arm_mhz`).
 
 **Already near the hardware limits** (don't spend time here):
 - 4-disk raw reads reach 364 MB/s (dfly-arm.md, Progress 9a). That is the
@@ -77,7 +80,7 @@ The **top 10 is in §8**, the **measurement plan in §9**.
 
 | | Hardware | Today | Evidence |
 |---|---|---|---|
-| ARM clock | BCM2711 C0 rev 1.4+: 1800 MHz with `arm_boost=1`, 1500 MHz without | 1200 MHz, set through the mailbox (`hw.bcmmbox.arm_mhz` default 1200, fork `85d170c76b`) | dmesg `bcmmbox0: ARM clock 1200 MHz (max 1500)`; `tools/pisd/boot/config.txt` has no `arm_boost` |
+| ARM clock | BCM2711 C0 rev 1.4+: 1800 MHz with `arm_boost=1`, 1500 MHz without | 1500 MHz since 2026-12-17 (1200 before), set through the mailbox (`hw.bcmmbox.arm_mhz`, fork `85d170c76b`; set 1200 on a 2.4 A supply) | dmesg `bcmmbox0: ARM clock 1500 MHz (max 1500)`; `tools/pisd/boot/config.txt` has no `arm_boost` |
 | Throttling | Firmware caps at 80 °C (soft) and 85 °C (hard), and reports under-voltage | All `hw.sensors.bcmmbox0.indicator*` Off; SoC 65 °C under the suite | sysctl on the Pi |
 
 - **Gap:** 300–600 MHz of headroom (+25% to +50% per core *(est.,

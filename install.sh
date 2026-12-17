@@ -142,8 +142,11 @@ pw groupmod "$FLYNAS_GROUP" -m www
 step "Deploying files"
 cp -R "${OVERLAY_DIR}/." /
 chmod +x /usr/local/etc/rc.d/flynas /usr/local/etc/rc.d/flvolumes \
-    /usr/local/etc/rc.d/flcrypt /usr/local/etc/rc.d/flvms
+    /usr/local/etc/rc.d/flcrypt /usr/local/etc/rc.d/flvms \
+    /usr/local/etc/rc.d/flusbss "${FLYNAS_DIR}"/scripts/usbss.sh
 chmod +x "${FLYNAS_DIR}"/cron/*.sh 2>/dev/null || true
+# devd reads /usr/local/etc/devd/*.conf (flusbss.conf) only at start.
+service devd restart >/dev/null 2>&1 || true
 
 # --- Compile and install setuid helper ---
 

@@ -1,0 +1,32 @@
+#!/bin/sh
+#
+# flusbss — before the data volumes mount, power-cycle the hub port of
+# any USB 3 disk that attached at USB 2 speed (see
+# /usr/local/flynas/scripts/usbss.sh).  Nothing on the USB disks is
+# mounted yet at this point, so the cycle is safe.  A disk that is
+# still slow afterwards is only logged; flvolumes mounts it anyway.
+#
+# rc.conf:
+#   flusbss_enable="YES"
+#   usbss_ids, usbss_tries: see usbss.sh
+
+# PROVIDE: flusbss
+# REQUIRE: FILESYSTEMS kld
+# BEFORE: flvolumes flcrypt
+
+. /etc/rc.subr
+
+name="flusbss"
+rcvar="flusbss_enable"
+start_cmd="flusbss_start"
+stop_cmd=":"
+
+flusbss_start()
+{
+	# 3 s for drives behind a hub to finish attaching
+	/usr/local/flynas/scripts/usbss.sh -s 3 || true
+}
+
+load_rc_config $name
+: ${flusbss_enable:="YES"}
+run_rc_command "$1"
